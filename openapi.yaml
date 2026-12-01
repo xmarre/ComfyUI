@@ -5024,8 +5024,9 @@ paths:
                     type: string
                 - description: |
                     Maximum dimension (width or height) to resize the image to, preserving aspect ratio.
-                    The image is fit within a res x res box. Returns a JPEG thumbnail.
-                    Only applies to raster image files (PNG, JPEG, WebP, GIF).
+                    Local ComfyUI fits supported PNG and JPEG files within a res x res box without enlarging them.
+                    Larger images return JPEG, or WebP when preserving transparency or when preview=webp is supplied.
+                    The original is served for unsupported images, images already within the box and channel requests.
                   in: query
                   name: res
                   schema:
@@ -5038,7 +5039,12 @@ paths:
                     content:
                         image/jpeg:
                             schema:
-                                description: Resized JPEG thumbnail (returned when res parameter is used)
+                                description: JPEG file or resized JPEG preview
+                                format: binary
+                                type: string
+                        image/webp:
+                            schema:
+                                description: WebP file or resized WebP preview
                                 format: binary
                                 type: string
                         image/png:
