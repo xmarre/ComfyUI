@@ -109,7 +109,7 @@ async def test_revalidate_and_replace_cached_source(aiohttp_client, tmp_path, mo
 
 @pytest.mark.asyncio
 async def test_coalesce_and_bound_work_even_if_a_waiter_cancels(tmp_path, monkeypatch):
-    paths = [image_file(tmp_path / f'{i}.jpg') for i in range(3)]
+    paths = [image_file(tmp_path / f'{i}.jpg') for i in range(4)]
     keys = [key(path) for path in paths]
     started = asyncio.Event()
     release = threading.Event()
@@ -124,24 +124,26 @@ async def test_coalesce_and_bound_work_even_if_a_waiter_cancels(tmp_path, monkey
         return b'preview', 'image/jpeg'
 
     monkeypatch.setattr(view_thumbnails, '_render_thumbnail', render)
-    cache = view_thumbnails.ViewThumbnails(workers=1, max_pending=2)
+    cache = view_thumbnails.ViewThumbnails(workers=1, max_pending=3)
 
-    original = asyncio.create_task(cache._get(keys[0]))
+    original = asyncio.create_task(cache._get(keys[0], lambda: True))
     try:
         await started.wait()
-        duplicate = asyncio.create_task(cache._get(keys[0]))
-        queued = asyncio.create_task(cache._get(keys[1]))
+        duplicate = asyncio.create_task(cache._get(keys[0], lambda: True))
+        queued = asyncio.create_task(cache._get(keys[1], lambda: True))
+        abandoned = asyncio.create_task(cache._get(keys[2], lambda: False))
         await asyncio.sleep(0)
         original.cancel()
         with pytest.raises(asyncio.CancelledError):
             await original
         with pytest.raises(view_thumbnails.ThumbnailBusy):
-            await cache._get(keys[2])
+            await cache._get(keys[3], lambda: True)
         assert renders == [keys[0]]
     finally:
         release.set()
 
     assert await duplicate == await queued == (b'preview', 'image/jpeg')
+    assert await abandoned is None
     assert renders == keys[:2]
     assert not cache._inflight
 
@@ -159,11 +161,11 @@ async def test_cache_bounds_and_failure_retry(tmp_path, monkeypatch):
 
     monkeypatch.setattr(view_thumbnails, '_render_thumbnail', render)
     cache = view_thumbnails.ViewThumbnails(max_entries=2, max_bytes=5)
-    assert await cache._get(keys[0]) is None
-    assert await cache._get(keys[0]) == (b'123', 'image/jpeg')
-    assert await cache._get(keys[1]) == (b'456', 'image/jpeg')
-    assert await cache._get(keys[2]) == (b'789', 'image/jpeg')
-    assert await cache._get(keys[0]) == (b'12', 'image/jpeg')
+    assert await cache._get(keys[0], lambda: True) is None
+    assert await cache._get(keys[0], lambda: True) == (b'123', 'image/jpeg')
+    assert await cache._get(keys[1], lambda: True) == (b'456', 'image/jpeg')
+    assert await cache._get(keys[2], lambda: True) == (b'789', 'image/jpeg')
+    assert await cache._get(keys[0], lambda: True) == (b'12', 'image/jpeg')
     assert renders == [keys[0], keys[0], keys[1], keys[2], keys[0]]
     assert list(cache._cache) == [keys[2], keys[0]]
     assert cache._cache_bytes == 5

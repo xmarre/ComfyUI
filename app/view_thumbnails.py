@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import os
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -42,6 +43,7 @@ class ThumbnailKey:
     webp: bool
 
 Thumbnail = tuple[bytes, str]
+IsConnected = Callable[[], bool]
 
 
 def _is_sdr_png(file):
@@ -116,13 +118,20 @@ class ViewThumbnails:
         self._max_entries = max_entries
         self._max_bytes = max_bytes
         self._cache: OrderedDict[ThumbnailKey, Thumbnail] = OrderedDict()
-        self._inflight: dict[ThumbnailKey, asyncio.Task] = {}
+        self._inflight: dict[
+            ThumbnailKey, tuple[asyncio.Task[Thumbnail | None], set[IsConnected]]
+        ] = {}
         self._cache_bytes = 0
 
     async def response(self, request, path, version, *, size, webp):
         key = ThumbnailKey(path, version, size, webp)
+
+        def is_connected():
+            transport = request.transport
+            return transport is not None and not transport.is_closing()
+
         try:
-            thumbnail = await self._get(key)
+            thumbnail = await self._get(key, is_connected)
         except ThumbnailBusy:
             return web.Response(status=503, headers={'Cache-Control': 'no-store', 'Retry-After': '1'})
 
@@ -141,23 +150,32 @@ class ViewThumbnails:
             return web.Response(status=304, headers=headers)
         return web.Response(body=body, content_type=content_type, headers=headers)
 
-    async def _get(self, key: ThumbnailKey):
+    async def _get(self, key: ThumbnailKey, is_connected: IsConnected):
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
 
-        task = self._inflight.get(key)
-        if task is None:
+        inflight = self._inflight.get(key)
+        if inflight is None:
             if len(self._inflight) >= self._max_pending:
                 raise ThumbnailBusy()
-            task = asyncio.create_task(self._load(key))
-            self._inflight[key] = task
+            waiters: set[IsConnected] = set()
+            task = asyncio.create_task(self._load(key, waiters))
+            inflight = (task, waiters)
+            self._inflight[key] = inflight
 
-        return await asyncio.shield(task)
+        task, waiters = inflight
+        waiters.add(is_connected)
+        try:
+            return await asyncio.shield(task)
+        finally:
+            waiters.remove(is_connected)
 
-    async def _load(self, key: ThumbnailKey):
+    async def _load(self, key: ThumbnailKey, waiters: set[IsConnected]):
         try:
             async with self._workers:
+                if not any(is_connected() for is_connected in waiters):
+                    return None
                 thumbnail = await asyncio.to_thread(_render_thumbnail, key)
             if thumbnail is not None and (size := len(thumbnail[0])) <= self._max_bytes:
                 self._cache[key] = thumbnail
