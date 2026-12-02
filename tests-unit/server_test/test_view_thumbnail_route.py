@@ -59,3 +59,17 @@ async def test_resize_does_not_transcode_declined_png(view_client, tmp_path, mon
     assert response.status == 200
     assert response.content_type == 'image/png'
     assert await response.read() == path.read_bytes()
+
+
+async def test_explicit_preview_quality_varies_the_representation(view_client, tmp_path):
+    with Image.effect_noise((320, 256), 80).convert('RGB') as image:
+        image.save(tmp_path / 'detail.png')
+
+    params = {'filename': 'detail.png', 'res': '128', 'preview': 'jpeg;20'}
+    low = await view_client.get('/view', params=params)
+    low_body = await low.read()
+    high = await view_client.get('/view', params={**params, 'preview': 'jpeg;90'})
+    high_body = await high.read()
+    assert low.content_type == high.content_type == 'image/jpeg'
+    assert len(low_body) < len(high_body)
+    assert low.headers['ETag'] != high.headers['ETag']

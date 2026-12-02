@@ -5030,6 +5030,7 @@ paths:
                     preview=webp or preview=jpeg selects a format, and an optional semicolon-delimited quality sets encoding quality.
                     Transparent images use WebP. Small images without preview, unsupported PNG or JPEG variants, and images that exceed the thumbnail decode limit can return the full-resolution original.
                     Files with other extensions and requests with a channel parameter continue through the legacy view path.
+                    The 8 MiB cache holds compressed thumbnails. Two workers can allocate decoder and resize buffers concurrently, outside the cache budget.
                   in: query
                   name: res
                   schema:
