@@ -41,6 +41,7 @@ class ThumbnailKey:
     version: SourceVersion
     size: int
     webp: bool
+    quality: int | None = None
 
 Thumbnail = tuple[bytes, str]
 IsConnected = Callable[[], bool]
@@ -74,7 +75,7 @@ def _render_thumbnail(key: ThumbnailKey) -> Thumbnail | None:
                     return None
                 if image.format not in ('JPEG', 'PNG') or getattr(image, 'n_frames', 1) != 1:
                     return None
-                if max(image.size) <= key.size:
+                if max(image.size) <= key.size and key.quality is None:
                     return None
 
                 if image.format == 'JPEG':
@@ -89,11 +90,12 @@ def _render_thumbnail(key: ThumbnailKey) -> Thumbnail | None:
                 ImageOps.exif_transpose(image, in_place=True)
                 mode = 'RGBA' if has_alpha else 'RGB'
                 format_name = 'webp' if key.webp or has_alpha else 'jpeg'
+                quality = 85 if key.quality is None else key.quality
                 if image.mode == mode:
-                    data = _encode_thumbnail(image, key.size, format_name, profile)
+                    data = _encode_thumbnail(image, key.size, format_name, quality, profile)
                 else:
                     with image.convert(mode) as preview:
-                        data = _encode_thumbnail(preview, key.size, format_name, profile)
+                        data = _encode_thumbnail(preview, key.size, format_name, quality, profile)
 
             if SourceVersion.from_stat(os.fstat(file.fileno())) == key.version:
                 return data, f'image/{format_name}'
@@ -102,10 +104,10 @@ def _render_thumbnail(key: ThumbnailKey) -> Thumbnail | None:
     return None
 
 
-def _encode_thumbnail(image, size, format_name, profile):
+def _encode_thumbnail(image, size, format_name, quality, profile):
     image.thumbnail((size, size), Image.Resampling.LANCZOS)
     with BytesIO() as buffer:
-        image.save(buffer, format=format_name, quality=85, icc_profile=profile)
+        image.save(buffer, format=format_name, quality=quality, icc_profile=profile)
         return buffer.getvalue()
 
 
@@ -123,8 +125,8 @@ class ViewThumbnails:
         ] = {}
         self._cache_bytes = 0
 
-    async def response(self, request, path, version, *, size, webp):
-        key = ThumbnailKey(path, version, size, webp)
+    async def response(self, request, path, version, *, size, webp, quality=None):
+        key = ThumbnailKey(path, version, size, webp, quality)
 
         def is_connected():
             transport = request.transport

@@ -660,10 +660,18 @@ class PromptServer():
                         and filename.lower().endswith(view_thumbnails.IMAGE_EXTENSIONS)
                     )
                     if can_resize:
-                        preview_format = request.rel_url.query.get('preview', '').split(';', 1)[0]
+                        preview = request.rel_url.query.get('preview')
+                        webp, quality = False, None
+                        if preview is not None:
+                            preview_info = preview.split(';')
+                            webp = preview_info[0] != 'jpeg'
+                            try:
+                                quality = max(0, min(100, int(preview_info[-1])))
+                            except ValueError:
+                                quality = 90
                         thumbnail = await self.view_thumbnails.response(
                             request, file, view_thumbnails.SourceVersion.from_stat(source_stat),
-                            size=int(res), webp=preview_format == 'webp',
+                            size=int(res), webp=webp, quality=quality,
                         )
                         if thumbnail is not None:
                             return thumbnail

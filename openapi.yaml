@@ -5025,8 +5025,11 @@ paths:
                 - description: |
                     Maximum dimension (width or height) to resize the image to, preserving aspect ratio.
                     Local ComfyUI fits supported PNG and JPEG files within a res x res box without enlarging them.
-                    Larger images return JPEG, or WebP when preserving transparency or when preview=webp is supplied.
-                    The original is served for unsupported images, images already within the box and channel requests.
+                    Eligible images larger than the box return JPEG, or WebP when preserving transparency.
+                    A preview parameter also encodes eligible smaller images without enlarging them.
+                    preview=webp or preview=jpeg selects a format, and an optional semicolon-delimited quality sets encoding quality.
+                    Transparent images use WebP. Small images without preview, unsupported PNG or JPEG variants, and images that exceed the thumbnail decode limit can return the full-resolution original.
+                    Files with other extensions and requests with a channel parameter continue through the legacy view path.
                   in: query
                   name: res
                   schema:
