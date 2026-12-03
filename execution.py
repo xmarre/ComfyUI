@@ -1444,6 +1444,17 @@ class PromptQueue:
                     return True
         return False
 
+    def get_job_outputs_snapshot(self, prompt_id):
+        """Read a job's published outputs. Queue items have no stored outputs yet."""
+        with self.mutex:
+            if prompt_id in self.history:
+                return self.history[prompt_id]['outputs']
+            if any(item[1] == prompt_id for item in self.currently_running.values()):
+                return {}
+            if any(item[1] == prompt_id for item in self.queue):
+                return {}
+            return None
+
     def get_history(self, prompt_id=None, max_items=None, offset=-1, map_function=None):
         with self.mutex:
             if prompt_id is None:

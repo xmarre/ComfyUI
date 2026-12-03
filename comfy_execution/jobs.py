@@ -109,6 +109,43 @@ def normalize_outputs(outputs: dict) -> dict:
         normalized[node_id] = normalized_node
     return normalized
 
+
+def project_job_outputs(outputs: dict) -> dict:
+    """Return file descriptors and text using the same node and output keys as job detail."""
+    projected = {}
+    for node_id, node_outputs in outputs.items():
+        if not isinstance(node_outputs, dict):
+            continue
+        node = {}
+        for media_type, items in node_outputs.items():
+            if media_type == 'text' and isinstance(items, str):
+                node[media_type] = items
+                continue
+            if not isinstance(items, (list, tuple)) or media_type == 'animated':
+                continue
+            selected = []
+            for item in items:
+                if isinstance(item, dict):
+                    if isinstance(item.get('filename'), str) or (
+                        media_type == 'text' and isinstance(item.get('content'), str)
+                    ):
+                        selected.append(item)
+                elif isinstance(item, str):
+                    # Only the suffix is needed to recognize legacy 3D file strings.
+                    # Other strings can be large, unrelated custom node reports.
+                    if has_3d_extension(item[-5:]):
+                        selected.append(normalize_output_item(item))
+                    elif media_type == 'text':
+                        selected.append(item)
+            if selected:
+                node[media_type] = selected
+        if node:
+            if isinstance(node_outputs.get('animated'), list):
+                node['animated'] = node_outputs['animated']
+            projected[node_id] = node
+    return projected
+
+
 # Text preview truncation limit (1024 characters) to prevent preview_output bloat
 TEXT_PREVIEW_MAX_LENGTH = 1024
 
