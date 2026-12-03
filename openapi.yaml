@@ -3557,6 +3557,49 @@ paths:
             summary: Get full job details
             tags:
                 - workflow
+    /api/jobs/{job_id}/outputs:
+        get:
+            operationId: getJobOutputDescriptors
+            summary: Get stored job output descriptors
+            description: |
+                Returns file descriptors and text from stored node outputs, preserving
+                their node IDs, output keys and list order. Pending and running jobs
+                return an empty outputs object. Use the job detail endpoint for workflow,
+                execution metadata and other custom node data. The local server advertises
+                this route via the job_output_descriptors feature flag.
+            x-runtime:
+                - local
+            parameters:
+                - description: Job identifier (UUID)
+                  in: path
+                  name: job_id
+                  required: true
+                  schema:
+                    format: uuid
+                    type: string
+            responses:
+                "200":
+                    description: Success - Stored output descriptors retrieved
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                required: [id, outputs]
+                                properties:
+                                    id:
+                                        type: string
+                                    outputs:
+                                        type: object
+                                        additionalProperties:
+                                            type: object
+                "404":
+                    description: Job not found
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+            tags:
+                - workflow
     /api/jobs/{job_id}/assets:
         get:
             description: |
