@@ -55,13 +55,15 @@ PREVIEWABLE_MEDIA_TYPES = frozenset({'images', 'video', 'audio', '3d', 'text'})
 
 # 3D file extensions for preview fallback (no dedicated media_type exists)
 THREE_D_EXTENSIONS = frozenset({'.obj', '.fbx', '.gltf', '.glb', '.usdz'})
+_THREE_D_EXTENSION_LENGTH = max(map(len, THREE_D_EXTENSIONS))
 
 # Text file extensions for preview fallback (the formats SaveText can produce)
 TEXT_EXTENSIONS = frozenset({'.txt', '.md', '.json'})
 
 
 def has_3d_extension(filename: str) -> bool:
-    lower = filename.lower()
+    # Custom UI outputs can be large report strings. Only inspect the suffix.
+    lower = filename[-_THREE_D_EXTENSION_LENGTH:].lower()
     return any(lower.endswith(ext) for ext in THREE_D_EXTENSIONS)
 
 
@@ -108,6 +110,42 @@ def normalize_outputs(outputs: dict) -> dict:
             normalized_node[media_type] = normalized_items
         normalized[node_id] = normalized_node
     return normalized
+
+
+def project_job_outputs(outputs: dict) -> dict:
+    """Return file descriptors and text using the same node and output keys as job detail."""
+    projected = {}
+    for node_id, node_outputs in outputs.items():
+        if not isinstance(node_outputs, dict):
+            continue
+        node = {}
+        for media_type, items in node_outputs.items():
+            if media_type == 'text' and isinstance(items, str):
+                node[media_type] = items
+                continue
+            if not isinstance(items, (list, tuple)) or media_type == 'animated':
+                continue
+            selected = []
+            for item in items:
+                if isinstance(item, dict):
+                    if isinstance(item.get('filename'), str) or (
+                        media_type == 'text' and isinstance(item.get('content'), str)
+                    ):
+                        selected.append(item)
+                elif isinstance(item, str):
+                    normalized = normalize_output_item(item)
+                    if normalized is not None:
+                        selected.append(normalized)
+                    elif media_type == 'text':
+                        selected.append(item)
+            if selected:
+                node[media_type] = selected
+        if node:
+            if isinstance(node_outputs.get('animated'), list):
+                node['animated'] = node_outputs['animated']
+            projected[node_id] = node
+    return projected
+
 
 # Text preview truncation limit (1024 characters) to prevent preview_output bloat
 TEXT_PREVIEW_MAX_LENGTH = 1024

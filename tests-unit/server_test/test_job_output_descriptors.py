@@ -1,0 +1,99 @@
+import asyncio
+from unittest.mock import MagicMock
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+
+@pytest.mark.asyncio
+async def test_job_output_descriptors_preserve_files_and_exclude_unrelated_payloads(
+    monkeypatch,
+):
+    from comfy.cli_args import args
+
+    monkeypatch.setattr(args, "cpu", True)
+    import execution
+    import server
+
+    prompt_server = server.PromptServer(asyncio.get_running_loop(), MagicMock(enabled=False))
+    prompt_server.add_routes()
+    queue = prompt_server.prompt_queue
+
+    files = [
+        {"filename": "b.png", "subfolder": "sub", "type": "output", "preview_id": "thumb"},
+        {"filename": "a.png", "subfolder": "", "type": "temp"},
+    ]
+    media = {"filename": "clip.mp4", "format": "video/mp4", "frame_rate": 30}
+    diagnostic = "x" * 5_000_000
+    outputs = {
+        "9": {"images": files, "animated": [False, True]},
+        "2": {"gifs": [media], "diagnostics": [diagnostic]},
+        "7": {"files": ["shape.GLB"], "text": ["inline text"]},
+        "1": {"report": [diagnostic]},
+    }
+
+    def put(job_id):
+        queue.put((0, job_id, {"graph": "private workflow"}, {"create_time": 1}, [], {"secret": "credential"}))
+
+    def finish(job_id, status, result):
+        put(job_id)
+        _, index = queue.get(timeout=0)
+        queue.task_done(
+            index,
+            {"outputs": result, "meta": {"execution": "details"}},
+            execution.PromptQueue.ExecutionStatus(status, status == "success", []),
+            process_item=lambda item: item[:5],
+        )
+
+    finish("completed", "success", outputs)
+    finish("failed", "error", {"7": {"text": ["partial text"]}})
+    put("running")
+    queue.get(timeout=0)
+    put("pending")
+
+    async with TestClient(TestServer(prompt_server.app)) as client:
+        for route in ("/api/jobs/missing/outputs", "/api/jobs/not-a-uuid/outputs"):
+            response = await client.get(route)
+            assert response.status == 404
+            assert await response.json() == {"error": "Job not found"}
+
+        for active in ("running", "pending"):
+            response = await client.get(f"/api/jobs/{active}/outputs")
+            assert await response.json() == {"id": active, "outputs": {}}
+
+        response = await client.get("/api/jobs/failed/outputs")
+        assert await response.json() == {
+            "id": "failed",
+            "outputs": {"7": {"text": ["partial text"]}},
+        }
+
+        full = await (await client.get("/api/jobs/completed")).json()
+        assert full["outputs"]["1"]["report"] == [diagnostic]
+        assert full["workflow"]["prompt"] == {"graph": "private workflow"}
+        assert full["execution_meta"] == {"execution": "details"}
+
+        def reject_full_history_read(*args, **kwargs):
+            pytest.fail("The output route tried to read full history")
+
+        monkeypatch.setattr(queue, "get_history", reject_full_history_read)
+        response = await client.get("/api/jobs/completed/outputs")
+        assert response.status == 200
+        assert response.content_length < 1024
+        projected = await response.json()
+        assert list(projected["outputs"]) == ["9", "2", "7"]
+        assert projected == {
+            "id": "completed",
+            "outputs": {
+                "9": {"images": files, "animated": [False, True]},
+                "2": {"gifs": [media]},
+                "7": {
+                    "files": [{"filename": "shape.GLB", "type": "output", "subfolder": "", "mediaType": "3d"}],
+                    "text": ["inline text"],
+                },
+            },
+        }
+
+        queue.delete_history_item("completed")
+        assert (await client.get("/api/jobs/completed/outputs")).status == 404
+        queue.wipe_history()
+        assert (await client.get("/api/jobs/failed/outputs")).status == 404
