@@ -55,17 +55,19 @@ PREVIEWABLE_MEDIA_TYPES = frozenset({'images', 'video', 'audio', '3d', 'text'})
 
 # 3D file extensions for preview fallback (no dedicated media_type exists)
 THREE_D_EXTENSIONS = frozenset({'.obj', '.fbx', '.gltf', '.glb', '.usdz'})
+_THREE_D_EXTENSION_LENGTH = max(map(len, THREE_D_EXTENSIONS))
 
 # Text file extensions for preview fallback (the formats SaveText can produce)
 TEXT_EXTENSIONS = frozenset({'.txt', '.md', '.json'})
 
 
 def has_3d_extension(filename: str) -> bool:
-    lower = filename.lower()
+    # Custom UI outputs can be large report strings. Only inspect the suffix.
+    lower = filename[-_THREE_D_EXTENSION_LENGTH:].lower()
     return any(lower.endswith(ext) for ext in THREE_D_EXTENSIONS)
 
 
-def normalize_output_item(item):
+def normalize_output_item(item, media_type=None):
     """Normalize a single output list item for the jobs API.
 
     Returns the normalized item, or None to exclude it.
@@ -74,7 +76,7 @@ def normalize_output_item(item):
     if item is None:
         return None
     if isinstance(item, str):
-        if has_3d_extension(item):
+        if media_type != 'text' and has_3d_extension(item):
             return {'filename': item, 'type': 'output', 'subfolder': '', 'mediaType': '3d'}
         return None
     if isinstance(item, dict):
@@ -103,11 +105,48 @@ def normalize_outputs(outputs: dict) -> dict:
             for item in items:
                 if item is None:
                     continue
-                norm = normalize_output_item(item)
+                norm = normalize_output_item(item, media_type)
                 normalized_items.append(norm if norm is not None else item)
             normalized_node[media_type] = normalized_items
         normalized[node_id] = normalized_node
     return normalized
+
+
+def project_job_outputs(outputs: dict) -> dict:
+    """Return file descriptors and text using the same node and output keys as job detail."""
+    projected = {}
+    for node_id, node_outputs in outputs.items():
+        if not isinstance(node_outputs, dict):
+            continue
+        node = {}
+        for media_type, items in node_outputs.items():
+            if media_type == 'text' and isinstance(items, str):
+                node[media_type] = items
+                continue
+            if not isinstance(items, (list, tuple)) or media_type == 'animated':
+                continue
+            selected = []
+            for item in items:
+                if isinstance(item, dict):
+                    if isinstance(item.get('filename'), str) or (
+                        media_type == 'text' and isinstance(item.get('content'), str)
+                    ):
+                        selected.append(item)
+                elif isinstance(item, str):
+                    if media_type == 'text':
+                        selected.append(item)
+                    else:
+                        normalized = normalize_output_item(item, media_type)
+                        if normalized is not None:
+                            selected.append(normalized)
+            if selected:
+                node[media_type] = selected
+        if node:
+            if isinstance(node_outputs.get('animated'), list):
+                node['animated'] = node_outputs['animated']
+            projected[node_id] = node
+    return projected
+
 
 # Text preview truncation limit (1024 characters) to prevent preview_output bloat
 TEXT_PREVIEW_MAX_LENGTH = 1024
@@ -305,7 +344,7 @@ def get_outputs_summary(outputs: dict) -> tuple[int, Optional[dict]]:
             for item in items:
                 if not isinstance(item, dict):
                     # Handle text outputs (non-dict items like strings or tuples)
-                    normalized = normalize_output_item(item)
+                    normalized = normalize_output_item(item, media_type)
                     if normalized is None:
                         # Not a 3D file string — check for text preview
                         if media_type == 'text':
@@ -368,7 +407,7 @@ def count_previewable_outputs(outputs: dict) -> int:
                 continue
             for item in items:
                 if not isinstance(item, dict):
-                    item = normalize_output_item(item)
+                    item = normalize_output_item(item, media_type)
                     if item is None:
                         continue
                 if is_previewable(media_type, item):
