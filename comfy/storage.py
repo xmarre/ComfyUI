@@ -3,8 +3,10 @@ import logging
 import os
 import platform
 import re
+import tempfile
 
 import comfy_aimdo.storage
+from comfy.cli_args import args
 
 
 _NVME_NAMESPACE = re.compile(r"^(nvme\d+)n\d+$")
@@ -79,6 +81,14 @@ def fast_storage(path):
     return None
 
 
+@functools.lru_cache(maxsize=None)
+def anonymous_fast_disk():
+    # Linux anonymous files are memfds and already live in RAM.
+    if os.name != "nt":
+        return not args.disable_fast_disk
+    return model_fast_disk([tempfile.gettempdir()])
+
+
 def annotate_state_dict(state_dict, path):
     path = os.path.realpath(path)
     for value in state_dict.values():
@@ -97,11 +107,14 @@ def state_dict_fast_disk(state_dict):
                 path = getattr(untyped_storage(), "_comfy_source_path", None)
                 if path is not None:
                     paths.add(path)
-    return model_fast_disk(sorted(paths)) if paths else False
+    return model_fast_disk(sorted(paths))
 
 
 def model_fast_disk(paths):
-    results = [fast_storage(path) for path in paths]
-    fast = bool(results) and all(result is True for result in results)
+    if args.fast_disk or args.disable_fast_disk:
+        fast = not args.disable_fast_disk
+    else:
+        results = [fast_storage(path) for path in paths]
+        fast = bool(results) and all(result is True for result in results)
     logging.info("Model storage policy: fast_disk=%s paths=%s", fast, [os.path.realpath(path) for path in paths])
     return fast
