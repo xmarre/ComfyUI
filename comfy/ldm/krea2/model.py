@@ -5,6 +5,9 @@ concatenated into one sequence and run through ``layers`` shared transformer blo
 AdaLN-single modulation, GQA + per-head QK-norm + sigmoid-gated attention, SwiGLU MLP, and 3-axis RoPE.
 """
 
+import functools
+import logging
+import os
 from typing import Optional
 
 import torch
@@ -47,6 +50,24 @@ class QKNorm(nn.Module):
         return self.qnorm(q), self.knorm(k)
 
 
+_SHARE_INT8 = os.getenv("COMFY_KREA2_SHARED_INT8") == "1"
+
+
+@functools.lru_cache(maxsize=8)
+def _report_group(count, active):
+    logging.info("Krea 2 shared INT8 requested for %d projections, route=%s",
+                 count, "shared" if active else "standard")
+
+
+def _project_group(x, *linears):
+    if torch.compiler.is_compiling() or not x.is_cuda or torch.cuda.is_current_stream_capturing():
+        return NotImplemented
+    project = getattr(type(linears[0]), "shared_int8_input", None)
+    outputs = project(x, linears) if project is not None else NotImplemented
+    _report_group(len(linears), outputs is not NotImplemented)
+    return outputs
+
+
 class SwiGLU(nn.Module):
     def __init__(self, features: int, multiplier: int, bias: bool = False, multiple: int = 128,
                  device=None, dtype=None, operations=None):
@@ -58,6 +79,14 @@ class SwiGLU(nn.Module):
         self.down = operations.Linear(mlpdim, features, bias=bias, device=device, dtype=dtype)
 
     def forward(self, x):
+        if _SHARE_INT8:
+            pair = _project_group(x, self.gate, self.up)
+            if pair is not NotImplemented:
+                # Both outputs are fresh, private allocations. Reuse gate
+                # storage and release up before the down projection.
+                active = F.silu(pair[0], inplace=True).mul_(pair[1])
+                del pair
+                return self.down(active)
         return self.down(F.silu(self.gate(x)).mul_(self.up(x)))
 
 
@@ -79,7 +108,12 @@ class Attention(nn.Module):
     def forward(self, x, freqs=None, mask=None, transformer_options={}):
         transformer_patches = transformer_options.get("patches", {})
         extra_options = transformer_options.copy()
-        q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
+        group = _project_group(x, self.wq, self.wk, self.wv, self.gate) if _SHARE_INT8 else NotImplemented
+        if group is NotImplemented:
+            q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
+        else:
+            q, k, v, gate = group
+            del group
         q = rearrange(q, "B L (H D) -> B H L D", H=self.heads)
         k = rearrange(k, "B L (H D) -> B H L D", H=self.kvheads)
         v = rearrange(v, "B L (H D) -> B H L D", H=self.kvheads)
