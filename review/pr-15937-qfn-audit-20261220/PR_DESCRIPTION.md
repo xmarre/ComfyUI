@@ -39,7 +39,7 @@ Rebased onto current `master`, including the per-prompt cache binding from Multi
 - `pytest tests-unit/execution_test`: 305 passed (`master`: 227).
 - `pytest tests/execution --skip-timing-checks` (CPU): 351 passed, 7 skipped, the same as `master`.
 - `ruff check` on the changed files: passed.
-- Key construction for a 300-node chain: scalar inputs 1.9 s → 0.11 s; 200-element list inputs 4.2 s → 0.19 s versus `master`. Hashing every key: 17 ms → 1.8 ms.
+- 300-node chain, CPU, stubbed torch: key construction with scalar inputs 1.25 s → 0.11 s and with 200-element list inputs 3.8 s → 0.19 s versus `master`. Hashing all 300 keys again takes 0.02 ms (`master`: 0.004 ms; previous revision of this PR: 299 ms with list inputs).
 
 ## Scope
 

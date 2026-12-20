@@ -132,10 +132,17 @@ n= 300 list200    add_keys   11413.7 ms | hash all keys (set build)   364.43 ms
 pr     : tests-unit/execution_test/test_caching.py test_graph_utils.py -> 40 passed
 merged : same -> 40 passed
 ### Revised PR head fe30a68 (probes against the rebased tree)
-p_perf: n=50 scalars 3.3 ms / list200 15.7 ms; n=150 24.9 / 56.4 ms; n=300 107.0 / 187.2 ms; full hash pass 1.8-1.9 ms at n=300
+p_perf (add_keys): n=50 scalars 3.3 ms / list200 15.7 ms; n=150 24.9 / 56.4 ms; n=300 107.0 / 187.2 ms
 p_alias: d=12,16,20 -> Unhashable (repeated references charged full logical size)
 p_provider: digest a8c3222fce840149 (identical to the previous PR revision)
 p_pickle: _SignatureTuple survives pickle/deepcopy with equal value and hash
 tests-unit/execution_test: 305 passed (master 227)
 tests/execution --skip-timing-checks (CPU): 351 passed, 7 skipped (master: identical)
 ruff check (6 changed files): passed
+### Correction: steady-state key hashing (p_hash_clean, n=300; first build / steady-state min)
+The p_perf "hash all keys" column also timed deallocation of the previous shape's objects; use these figures instead.
+base   scalars 0.31 / 0.004 ms   list200 0.48 / 0.004 ms
+master scalars 0.35 / 0.004 ms   list200 0.44 / 0.004 ms
+pr     scalars 9.97 / 5.225 ms   list200 445.58 / 299.334 ms
+fe30a68 scalars 0.22 / 0.021 ms  list200 0.25 / 0.020 ms
+master p_perf add_keys n=300: scalars 1254.5 ms, list200 3817.6 ms
