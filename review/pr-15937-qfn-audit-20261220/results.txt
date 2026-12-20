@@ -1,0 +1,133 @@
+### p_boundaries @ base
+IS_CHANGED[node1] float            -> keyed
+IS_CHANGED[node1] np.float64       -> keyed
+IS_CHANGED[node1] str_sub          -> keyed
+IS_CHANGED[node1] np.int64         -> MISS
+IS_CHANGED[node1] bytes            -> keyed
+IS_CHANGED[node1] tuples_63        -> keyed
+IS_CHANGED[node1] tuples_64        -> keyed
+IS_CHANGED[node1] depth_7          -> keyed
+IS_CHANGED[node1] depth_8          -> keyed
+IS_CHANGED[node1] depth_9          -> keyed
+IS_CHANGED[node1] dict_strkeys     -> keyed
+IS_CHANGED[node1] list_of_np       -> keyed
+input[node1]      OrderedDict      -> keyed
+input[node1]      defaultdict      -> keyed
+input[node1]      namedtuple       -> keyed
+input[node1]      bytearray        -> keyed
+input[node1]      tuplekey_dict    -> keyed
+input[node1]      np.float64       -> keyed
+input[node1]      str_sub          -> keyed
+input[node1]      depth_31         -> keyed
+input[node1]      depth_32         -> keyed
+input[node1]      depth_33         -> keyed
+input[node1]      containers_9999  -> keyed
+input[node1]      containers_10000 -> keyed
+input[node1]      selfref          -> RAISE RecursionError
+input[node1]      set_mixed        -> MISS
+input[node1]      frozenset        -> MISS
+collide 1            vs True        : True
+collide [1, 2]       vs (1, 2)      : True
+collide 1            vs 1.0         : True
+collide {'a': 1}     vs [('a', 1)]  : False
+collide 0.0          vs -0.0        : True
+### p_budget @ base
+outer + 9999 inner = 10000 containers -> frozenset
+outer + 10000 inner = 10001 containers -> frozenset
+### p_islink @ base
+["1",0]=True ["1",-1]=True ["1",0.0]=True ["1",True]=True ("1",0)=False L(["1",0])=True [S("1"),0]=True ["1",np.int64(0)]=False ["1",np.float64(0)]=True [1,0]=False ["a","b"]=False
+### p_subclass_eq @ base
+IS_CHANGED LooseStr('v1') vs LooseStr('v2') keys equal: True
+input      LooseStr('v1') vs LooseStr('v2') keys equal: True
+### p_alias @ base
+d=12: to_hashable 10.4 ms, hash#1 0.0 ms, hash#2 0.0 ms, eq-distinct 1.2 ms (True)
+d=16: to_hashable 311.2 ms, hash#1 0.0 ms, hash#2 0.0 ms, eq-distinct 17.6 ms (True)
+d=20: to_hashable 12930.0 ms, hash#1 0.0 ms, hash#2 0.0 ms, eq-distinct 276.7 ms (True)
+### p_boundaries @ pr
+IS_CHANGED[node1] float            -> keyed
+IS_CHANGED[node1] np.float64       -> MISS
+IS_CHANGED[node1] str_sub          -> MISS
+IS_CHANGED[node1] np.int64         -> MISS
+IS_CHANGED[node1] bytes            -> keyed
+IS_CHANGED[node1] tuples_63        -> keyed
+IS_CHANGED[node1] tuples_64        -> MISS
+IS_CHANGED[node1] depth_7          -> keyed
+IS_CHANGED[node1] depth_8          -> keyed
+IS_CHANGED[node1] depth_9          -> MISS
+IS_CHANGED[node1] dict_strkeys     -> keyed
+IS_CHANGED[node1] list_of_np       -> MISS
+input[node1]      OrderedDict      -> MISS
+input[node1]      defaultdict      -> MISS
+input[node1]      namedtuple       -> MISS
+input[node1]      bytearray        -> MISS
+input[node1]      tuplekey_dict    -> MISS
+input[node1]      np.float64       -> MISS
+input[node1]      str_sub          -> MISS
+input[node1]      depth_31         -> keyed
+input[node1]      depth_32         -> keyed
+input[node1]      depth_33         -> MISS
+input[node1]      containers_9999  -> keyed
+input[node1]      containers_10000 -> keyed
+input[node1]      selfref          -> MISS
+input[node1]      set_mixed        -> keyed
+input[node1]      frozenset        -> keyed
+collide 1            vs True        : False
+collide [1, 2]       vs (1, 2)      : False
+collide 1            vs 1.0         : False
+collide {'a': 1}     vs [('a', 1)]  : False
+collide 0.0          vs -0.0        : True
+### p_budget @ pr
+outer + 9999 inner = 10000 containers -> tuple
+outer + 10000 inner = 10001 containers -> Unhashable
+### p_islink @ pr
+["1",0]=True ["1",-1]=False ["1",0.0]=False ["1",True]=False ("1",0)=False L(["1",0])=False [S("1"),0]=False ["1",np.int64(0)]=False ["1",np.float64(0)]=False [1,0]=False ["a","b"]=False
+### p_subclass_eq @ pr
+IS_CHANGED LooseStr('v1') vs LooseStr('v2') keys equal: False
+input      LooseStr('v1') vs LooseStr('v2') keys equal: False
+### p_alias @ pr
+d=12: to_hashable 0.1 ms, hash#1 0.1 ms, hash#2 0.1 ms, eq-distinct 0.2 ms (True)
+d=16: to_hashable 0.0 ms, hash#1 1.7 ms, hash#2 1.7 ms, eq-distinct 2.1 ms (True)
+d=20: to_hashable 0.0 ms, hash#1 26.8 ms, hash#2 27.0 ms, eq-distinct 37.6 ms (True)
+### p_alias @ pr d=22
+d=22: to_hashable 0.1 ms, hash#1 110.0 ms, hash#2 115.4 ms, eq-distinct 140.8 ms (True)
+### p_provider @ master PYTHONHASHSEED=0
+digest 1d7b77680f7698ab self_unequal False repr_len 390
+nan-ischanged: self_unequal True | key==rebuild False
+opaque input key type frozenset self_unequal True digest None
+### p_provider @ master PYTHONHASHSEED=1
+digest 1d7b77680f7698ab self_unequal False repr_len 390
+nan-ischanged: self_unequal True | key==rebuild False
+opaque input key type frozenset self_unequal True digest None
+### p_provider @ master PYTHONHASHSEED=999
+digest 1d7b77680f7698ab self_unequal False repr_len 390
+nan-ischanged: self_unequal True | key==rebuild False
+opaque input key type frozenset self_unequal True digest None
+### p_provider @ merged PYTHONHASHSEED=0
+digest a8c3222fce840149 self_unequal False repr_len 419
+nan-ischanged: self_unequal True | key==rebuild False
+opaque input key type Unhashable self_unequal True digest None
+### p_provider @ merged PYTHONHASHSEED=1
+digest a8c3222fce840149 self_unequal False repr_len 419
+nan-ischanged: self_unequal True | key==rebuild False
+opaque input key type Unhashable self_unequal True digest None
+### p_provider @ merged PYTHONHASHSEED=999
+digest a8c3222fce840149 self_unequal False repr_len 419
+nan-ischanged: self_unequal True | key==rebuild False
+opaque input key type Unhashable self_unequal True digest None
+### p_perf (recorded run; min of 3 add_keys, 5-pass avg set() hash) base
+n=  50 scalars(4) add_keys      21.1 ms | hash all keys (set build)     0.01 ms
+n=  50 list200    add_keys     105.8 ms | hash all keys (set build)     0.40 ms
+n= 150 scalars(4) add_keys     242.2 ms | hash all keys (set build)     3.35 ms
+n= 150 list200    add_keys    1167.8 ms | hash all keys (set build)     3.11 ms
+n= 300 scalars(4) add_keys    1926.8 ms | hash all keys (set build)    16.93 ms
+n= 300 list200    add_keys    4248.7 ms | hash all keys (set build)    13.02 ms
+### p_perf pr
+n=  50 scalars(4) add_keys      12.7 ms | hash all keys (set build)     0.28 ms
+n=  50 list200    add_keys     285.0 ms | hash all keys (set build)    13.23 ms
+n= 150 scalars(4) add_keys     127.5 ms | hash all keys (set build)     5.57 ms
+n= 150 list200    add_keys    2727.5 ms | hash all keys (set build)   100.25 ms
+n= 300 scalars(4) add_keys     514.5 ms | hash all keys (set build)    39.94 ms
+n= 300 list200    add_keys   11413.7 ms | hash all keys (set build)   364.43 ms
+### pytest (no torch; PR tests that stub it)
+pr     : tests-unit/execution_test/test_caching.py test_graph_utils.py -> 40 passed
+merged : same -> 40 passed
