@@ -170,7 +170,11 @@ are faster than base, so this is a shape-dependent risk rather than a uniform re
     captures `node = dynprompt.get_node(node_id)` before the await, and `DynamicPrompt.override_node`
     installs a *new* dict, so replacement stays invisible (in-place input mutation is visible because
     `get_node` returns live dicts). Base had the same staleness, so this is not a regression — it only
-    bounds what the guard actually covers.
+    bounds what the guard actually covers. Executed confirmation (probe12): replacing node 2 through
+    `override_node` during the awaited IS_CHANGED phase — the pattern `comfy_extras/nodes_loop.py:231`
+    uses at runtime — left both revisions holding the pre-swap key (`kind=frozenset` on base,
+    `kind=tuple` on the PR, neither equal to the post-swap key, neither fail-closed). The guard therefore
+    covers in-place input mutation only.
 
 ## 5. Tests executed
 
@@ -195,7 +199,8 @@ corpus, probe2/probe3 CPU + call counts, probe4 provider digests + IS_CHANGED bo
 `validate_inputs` matrix in both trees, probe6 ancestry parity + budget cliffs + big ints, probe7 depth
 cliffs + cross-seed determinism, probe8 provider digests across hash seeds, probe9 blob line endings,
 probe10 end-to-end key stability with real `DynamicPrompt`/`IsChangedCache`, probe11 dangling link and
-`NOT_IDEMPOTENT` parity. Probe scripts hardcode `ROOT = D:\AI Code\comfyui\review-probes`; edit `ROOT` to
+`NOT_IDEMPOTENT` parity, probe12 whole-node replacement during the awaited IS_CHANGED phase in both trees.
+Probe scripts hardcode `ROOT = D:\AI Code\comfyui\review-probes`; edit `ROOT` to
 re-run from another checkout, and keep the `base/`, `pr/`, `master/` extracts beside it (mirrored here under
 `revisions/`).
 
@@ -249,7 +254,9 @@ re-validation, since 633 commits have landed in the two hot files.
   budget, provider key-digest change, or >32-level inputs.
 * Ecosystem callers of `to_hashable` and of external cache providers were not enumerated (out of repo scope).
 * The stale-`node` blind spot for `override_node` during the awaited IS_CHANGED phase (rejected hypothesis
-  10) has no coverage; whether any runtime path replaces a node mid-signature was not established.
+  10) is exercised by upstream (`comfy_extras/nodes_loop.py:231`) and reproduced by probe12, but has no
+  repository test and no PR coverage; whether a loop-close replacement can land inside an in-flight
+  signature pass under #17488 concurrent workflows was not established empirically.
 
 ## 10. Artifacts
 
