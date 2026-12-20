@@ -40,7 +40,7 @@ from comfy_execution.graph import (
     ExecutionList,
     get_input_info,
 )
-from comfy_execution.graph_utils import GraphBuilder, is_link
+from comfy_execution.graph_utils import GraphBuilder, is_link, validate_expanded_graph_links
 from comfy_execution.validation import LoopValidationError, validate_loops, validate_node_input
 from comfy_execution.progress import get_progress_state, reset_progress_state, activate_progress_state, clear_progress_state, add_progress_handler, WebUIProgressHandler
 from comfy_execution.utils import CurrentNodeContext, current_prompt_id
@@ -605,6 +605,7 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
             new_node_ids = []
             new_output_ids = []
             new_output_links = []
+            validate_expanded_graph_links(output_data)
             for i in range(len(output_data)):
                 new_graph, node_outputs = output_data[i]
                 if new_graph is None:

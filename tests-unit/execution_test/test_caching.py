@@ -256,10 +256,10 @@ def test_to_hashable_fails_closed_for_ambiguous_dict_ordering(caching_module, mo
     caching, _ = caching_module
     original = caching._primitive_signature_sort_key
 
-    def colliding_sort_key(obj):
+    def colliding_sort_key(obj, obj_type=None):
         if obj in ("a", "b"):
             return ("COLLIDE",)
-        return original(obj)
+        return original(obj, obj_type)
 
     monkeypatch.setattr(caching, "_primitive_signature_sort_key", colliding_sort_key)
 
@@ -275,10 +275,10 @@ def test_to_hashable_fails_closed_for_ambiguous_unordered_values(
     caching, _ = caching_module
     original = caching._primitive_signature_sort_key
 
-    def colliding_sort_key(obj):
+    def colliding_sort_key(obj, obj_type=None):
         if obj in ("a", "b"):
             return ("COLLIDE",)
-        return original(obj)
+        return original(obj, obj_type)
 
     monkeypatch.setattr(caching, "_primitive_signature_sort_key", colliding_sort_key)
 
@@ -306,7 +306,7 @@ def test_shallow_is_changed_signature_fails_closed_for_opaque_payload(caching_mo
     )
 
 
-def test_private_get_immediate_node_signature_fails_closed_for_opaque_input(caching_module, monkeypatch):
+def test_get_node_signature_fails_closed_for_opaque_input(caching_module, monkeypatch):
     caching, nodes_module = caching_module
     monkeypatch.setitem(nodes_module.NODE_CLASS_MAPPINGS, "UnitTestNode", _DummyNode)
 
@@ -324,9 +324,7 @@ def test_private_get_immediate_node_signature_fails_closed_for_opaque_input(cach
         _FakeIsChangedCache({"node": None}),
     )
 
-    signature = asyncio.run(
-        key_set._get_immediate_node_signature(dynprompt, "node", {}, None)
-    )
+    signature = asyncio.run(key_set.get_node_signature(dynprompt, "node"))
 
     assert isinstance(signature, caching.Unhashable)
 
@@ -462,122 +460,88 @@ def test_get_node_signature_fails_closed_when_ancestry_snapshot_fails_once(
     assert isinstance(signature, caching.Unhashable)
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    ["replace", "mutate_in_place", "remove", "become_link"],
-)
-def test_get_node_signature_fails_closed_when_snapshotted_non_link_input_changes(
+class _MutatingIsChangedCache(_FakeIsChangedCache):
+    def __init__(self, values, mutate_during):
+        super().__init__(values)
+        self._mutate_during = mutate_during
+
+    async def get(self, node_id):
+        mutate = self._mutate_during.pop(node_id, None)
+        if mutate is not None:
+            mutate()
+        return await super().get(node_id)
+
+
+def _mutation_dynprompt():
+    node_inputs = {"value": {"nested": [1]}, "link": ["ancestor", 0]}
+    dynprompt = _FakeDynPrompt(
+        {
+            "node": {"class_type": "UnitTestNode", "inputs": node_inputs},
+            "ancestor": {"class_type": "UnitTestNode", "inputs": {}},
+            "other": {"class_type": "UnitTestNode", "inputs": {"value": 1}},
+        }
+    )
+    return dynprompt, node_inputs
+
+
+_INPUT_MUTATIONS = {
+    "replace": lambda inputs: inputs.__setitem__("value", {"nested": [2]}),
+    "mutate_in_place": lambda inputs: inputs["value"]["nested"].append(2),
+    "remove": lambda inputs: inputs.__delitem__("value"),
+    "become_link": lambda inputs: inputs.__setitem__("value", ["ancestor", 0]),
+    "link_mutates_in_place": lambda inputs: inputs["link"].__setitem__(0, "other"),
+}
+
+
+@pytest.mark.parametrize("mutation", sorted(_INPUT_MUTATIONS))
+@pytest.mark.parametrize("mutate_during", ["node", "ancestor", "other"])
+def test_add_keys_fails_closed_when_inputs_change_during_an_await(
     caching_module,
     monkeypatch,
     mutation,
+    mutate_during,
 ):
     caching, nodes_module = caching_module
     monkeypatch.setitem(nodes_module.NODE_CLASS_MAPPINGS, "UnitTestNode", _DummyNode)
+    dynprompt, node_inputs = _mutation_dynprompt()
+    key_set = caching.CacheKeySetInputSignature(
+        dynprompt,
+        ["node", "other"],
+        _MutatingIsChangedCache(
+            {"node": None, "ancestor": None, "other": None},
+            {mutate_during: lambda: _INPUT_MUTATIONS[mutation](node_inputs)},
+        ),
+    )
 
-    node_inputs = {"value": {"nested": [1]}}
+    asyncio.run(key_set.add_keys(["node", "other"]))
+
+    assert isinstance(key_set.get_data_key("node"), caching.Unhashable)
+    assert not isinstance(key_set.get_data_key("other"), caching.Unhashable)
+
+
+def test_add_keys_fails_closed_for_descendants_of_an_ancestor_that_changes(caching_module, monkeypatch):
+    caching, nodes_module = caching_module
+    monkeypatch.setitem(nodes_module.NODE_CLASS_MAPPINGS, "UnitTestNode", _DummyNode)
+    ancestor_inputs = {"value": 1}
     dynprompt = _FakeDynPrompt(
         {
-            "node": {
-                "class_type": "UnitTestNode",
-                "inputs": node_inputs,
-            },
-            "ancestor": {
-                "class_type": "UnitTestNode",
-                "inputs": {},
-            },
+            "ancestor": {"class_type": "UnitTestNode", "inputs": ancestor_inputs},
+            "node": {"class_type": "UnitTestNode", "inputs": {"link": ["ancestor", 0]}},
         }
     )
     key_set = caching.CacheKeySetInputSignature(
         dynprompt,
-        ["node"],
-        _FakeIsChangedCache({"node": None, "ancestor": None}),
-    )
-    original = key_set._get_immediate_node_signature
-
-    async def mutate_before_immediate(
-        current_dynprompt,
-        current_node_id,
-        ancestor_order_mapping,
-        input_items,
-    ):
-        if current_node_id == "node":
-            if mutation == "replace":
-                node_inputs["value"] = {"nested": [2]}
-            elif mutation == "mutate_in_place":
-                node_inputs["value"]["nested"].append(2)
-            elif mutation == "remove":
-                del node_inputs["value"]
-            else:
-                node_inputs["value"] = ["ancestor", 0]
-        return await original(
-            current_dynprompt,
-            current_node_id,
-            ancestor_order_mapping,
-            input_items,
-        )
-
-    monkeypatch.setattr(
-        key_set,
-        "_get_immediate_node_signature",
-        mutate_before_immediate,
+        ["ancestor", "node"],
+        _MutatingIsChangedCache(
+            {"node": None, "ancestor": None},
+            {"node": lambda: ancestor_inputs.__setitem__("value", 2)},
+        ),
     )
 
-    signature = asyncio.run(key_set.get_node_signature(dynprompt, "node"))
+    asyncio.run(key_set.add_keys(["ancestor", "node"]))
 
-    assert isinstance(signature, caching.Unhashable)
-
-
-def test_get_node_signature_fails_closed_when_snapshotted_link_mutates_in_place(
-    caching_module,
-    monkeypatch,
-):
-    caching, nodes_module = caching_module
-    monkeypatch.setitem(nodes_module.NODE_CLASS_MAPPINGS, "UnitTestNode", _DummyNode)
-
-    node_inputs = {"link": ["ancestor", 0]}
-    dynprompt = _FakeDynPrompt(
-        {
-            "node": {
-                "class_type": "UnitTestNode",
-                "inputs": node_inputs,
-            },
-            "ancestor": {
-                "class_type": "UnitTestNode",
-                "inputs": {},
-            },
-        }
-    )
-    key_set = caching.CacheKeySetInputSignature(
-        dynprompt,
-        ["node"],
-        _FakeIsChangedCache({"node": None, "ancestor": None}),
-    )
-    original = key_set._get_immediate_node_signature
-
-    async def mutate_before_immediate(
-        current_dynprompt,
-        current_node_id,
-        ancestor_order_mapping,
-        input_items,
-    ):
-        if current_node_id == "node":
-            node_inputs["link"][0] = "replacement"
-        return await original(
-            current_dynprompt,
-            current_node_id,
-            ancestor_order_mapping,
-            input_items,
-        )
-
-    monkeypatch.setattr(
-        key_set,
-        "_get_immediate_node_signature",
-        mutate_before_immediate,
-    )
-
-    signature = asyncio.run(key_set.get_node_signature(dynprompt, "node"))
-
-    assert isinstance(signature, caching.Unhashable)
+    assert isinstance(key_set.get_data_key("ancestor"), caching.Unhashable)
+    assert isinstance(key_set.get_data_key("node"), caching.Unhashable)
 
 
 def test_get_node_signature_uses_stable_link_snapshot_when_live_link_is_unchanged(
@@ -609,3 +573,138 @@ def test_get_node_signature_uses_stable_link_snapshot_when_live_link_is_unchange
 
     assert not isinstance(signature, caching.Unhashable)
     assert signature[0][-1] == ("link", ("ANCESTOR", 0, 0))
+
+
+def _shared_reference_chain(depth):
+    value = [0]
+    for _ in range(depth):
+        value = [value, value]
+    return value
+
+
+def test_to_hashable_charges_repeated_references_their_full_logical_size(caching_module):
+    caching, _ = caching_module
+
+    assert isinstance(caching.to_hashable(_shared_reference_chain(20)), caching.Unhashable)
+
+
+def test_to_hashable_keys_small_repeated_references_like_copies(caching_module):
+    caching, _ = caching_module
+    row = [0, 0]
+
+    assert caching.to_hashable([row] * 100) == caching.to_hashable([[0, 0] for _ in range(100)])
+
+
+def test_to_hashable_charges_repeated_references_their_full_depth(caching_module):
+    caching, _ = caching_module
+    shared = [1]
+    for _ in range(20):
+        shared = [shared]
+    deep = shared
+    for _ in range(15):
+        deep = [deep]
+
+    assert not isinstance(caching.to_hashable(shared), caching.Unhashable)
+    assert isinstance(caching.to_hashable([shared, deep]), caching.Unhashable)
+
+
+def test_to_hashable_keys_numpy_scalars_with_their_numpy_type(caching_module):
+    caching, _ = caching_module
+    numpy = pytest.importorskip("numpy")
+
+    signature = caching.to_hashable([numpy.float64(1.5), numpy.int64(2), numpy.bool_(True)])
+
+    assert signature == caching.to_hashable([numpy.float64(1.5), numpy.int64(2), numpy.bool_(True)])
+    assert signature != caching.to_hashable([1.5, 2, True])
+    assert caching.to_hashable(numpy.float32(1.5)) != caching.to_hashable(numpy.float64(1.5))
+    assert type(caching.to_hashable(numpy.float64(1.5))[3]) is float
+
+
+def test_shallow_is_changed_signature_keys_numpy_scalars(caching_module):
+    caching, _ = caching_module
+    numpy = pytest.importorskip("numpy")
+
+    assert caching._shallow_is_changed_signature(numpy.float64(0.25)) == (
+        "primitive",
+        "numpy",
+        "float64",
+        0.25,
+    )
+
+
+class _PermissiveStr(str):
+    def __eq__(self, other):
+        return isinstance(other, str)
+
+    def __hash__(self):
+        return 0
+
+
+def test_primitive_subclasses_fail_closed_instead_of_matching_other_values(caching_module):
+    caching, _ = caching_module
+
+    assert isinstance(caching.to_hashable(_PermissiveStr("first")), caching.Unhashable)
+    assert isinstance(caching._shallow_is_changed_signature(_PermissiveStr("first")), caching.Unhashable)
+
+
+def _chain_dynprompt(length):
+    prompt = {"0": {"class_type": "UnitTestNode", "inputs": {"value": [1, 2, 3]}}}
+    for index in range(1, length):
+        prompt[str(index)] = {
+            "class_type": "UnitTestNode",
+            "inputs": {"link": [str(index - 1), 0], "value": [index]},
+        }
+    return _FakeDynPrompt(prompt), list(prompt)
+
+
+def test_add_keys_canonicalizes_each_node_input_mapping_twice(caching_module, monkeypatch):
+    caching, nodes_module = caching_module
+    monkeypatch.setitem(nodes_module.NODE_CLASS_MAPPINGS, "UnitTestNode", _DummyNode)
+    dynprompt, node_ids = _chain_dynprompt(6)
+    snapshotted = []
+    original = caching._snapshot_input_items
+
+    def counting_snapshot(inputs):
+        snapshotted.append(id(inputs))
+        return original(inputs)
+
+    monkeypatch.setattr(caching, "_snapshot_input_items", counting_snapshot)
+    key_set = caching.CacheKeySetInputSignature(
+        dynprompt,
+        node_ids,
+        _FakeIsChangedCache(dict.fromkeys(node_ids)),
+    )
+
+    asyncio.run(key_set.add_keys(node_ids))
+
+    assert len(snapshotted) == 2 * len(node_ids)
+
+
+def test_add_keys_matches_single_node_signatures(caching_module, monkeypatch):
+    caching, nodes_module = caching_module
+    monkeypatch.setitem(nodes_module.NODE_CLASS_MAPPINGS, "UnitTestNode", _DummyNode)
+    dynprompt, node_ids = _chain_dynprompt(4)
+    key_set = caching.CacheKeySetInputSignature(
+        dynprompt,
+        node_ids,
+        _FakeIsChangedCache(dict.fromkeys(node_ids)),
+    )
+
+    asyncio.run(key_set.add_keys(node_ids))
+
+    for node_id in node_ids:
+        single = asyncio.run(key_set.get_node_signature(dynprompt, node_id))
+        assert key_set.get_data_key(node_id) == single
+        assert hash(key_set.get_data_key(node_id)) == hash(single)
+
+
+def test_signature_tuple_matches_plain_tuple_equality_and_hash(caching_module):
+    caching, _ = caching_module
+    plain = (("primitive", "builtins", "int", 1), ("ANCESTOR", 0, 0))
+    signature = caching._SignatureTuple(plain)
+
+    assert signature == plain
+    assert plain == signature
+    assert hash(signature) == hash(plain)
+    assert signature != caching._SignatureTuple((plain[0],))
+    assert {signature: 1}[plain] == 1
