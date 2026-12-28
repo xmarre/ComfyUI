@@ -1,0 +1,85 @@
+{
+ "root": "~/comfy-perf/upstream",
+ "model_paths": "~/comfy-perf/model_paths.yaml",
+ "port": 8199,
+ "rounds": 1,
+ "flags": [
+  "--fast",
+  "fp16_accumulation"
+ ],
+ "prompt_timeout_s": 3600,
+ "unset_env": [
+  "VDN_H3_PERF_PROFILE",
+  "H3_LIFECYCLE_TRACE",
+  "COMFYUI_GLOBAL_TRIM"
+ ],
+ "arms": {
+  "upstream": {},
+  "upstream_ck": {
+   "flags": [
+    "--use-ck-attention"
+   ]
+  },
+  "static": {
+   "root": "~/comfy-perf/stack",
+   "flags": [
+    "--highvram",
+    "--disable-async-offload",
+    "--disable-pinned-memory",
+    "--disable-dynamic-vram",
+    "--cache-classic",
+    "--use-pytorch-cross-attention"
+   ]
+  }
+ },
+ "workloads": {
+  "h3_5s": {
+   "family": "h3",
+   "unet": "minimax_h3_ref2va_int8_convrot.safetensors",
+   "clip": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+   "vae": "minimax_h3_video_vae_fp16.safetensors",
+   "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+   "width": 1344,
+   "height": 768,
+   "reference_image": "reference.png",
+   "length": 124,
+   "steps": 4,
+   "warm_runs": 2,
+   "profile_call": 2
+  },
+  "h3_7s": {
+   "family": "h3",
+   "unet": "minimax_h3_ref2va_int8_convrot.safetensors",
+   "clip": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+   "vae": "minimax_h3_video_vae_fp16.safetensors",
+   "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+   "width": 1344,
+   "height": 768,
+   "reference_image": "reference.png",
+   "length": 175,
+   "steps": 4,
+   "warm_runs": 1,
+   "arms": [
+    "upstream",
+    "upstream_ck"
+   ]
+  },
+  "h3_14s": {
+   "family": "h3",
+   "unet": "minimax_h3_ref2va_int8_convrot.safetensors",
+   "clip": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+   "vae": "minimax_h3_video_vae_fp16.safetensors",
+   "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+   "width": 1344,
+   "height": 768,
+   "reference_image": "reference.png",
+   "length": 345,
+   "steps": 4,
+   "warm_runs": 1,
+   "arms": [
+    "upstream",
+    "upstream_ck"
+   ]
+  }
+ }
+}
