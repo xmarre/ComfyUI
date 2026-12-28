@@ -182,3 +182,29 @@ def test_minimax_h3_outer_sample_rebinds_between_invocations(monkeypatch):
                 latent_shapes=shape,
             )
     assert observed == [shapes_a, shapes_b]
+
+
+@pytest.mark.parametrize("frames, height, width, ticks", [
+    (52, 48, 66, 292), (62, 70, 94, 348), (102, 48, 66, 575), (102, 70, 94, 575),
+])
+def test_single_positive_budgets_one_packed_target(frames, height, width, ticks):
+    shapes = [(1, 24, frames, height, width), (1, 32, 2, ticks)]
+    model = _model(shapes)
+    positive = {"cross_attn": torch.empty(1, 4890, 8),
+                "minimax_refs": [{"kind": "image", "latent_h": 44, "latent_w": 60}] * 7}
+    rows = frames * (height // 2) * (width // 2) + 2 * ticks + 4890 + 7 * 660
+    expected = rows * model.PACKED_ROW_MEMORY_BYTES
+
+    def estimate(entries):
+        return comfy.sampler_helpers.estimate_memory(
+            SimpleNamespace(model=model), _packed_scalar_shape(shapes), {"positive": entries})
+
+    assert estimate([positive]) == (expected, expected)
+    assert estimate([positive, positive]) == (2 * expected, expected)
+
+
+def test_single_positive_keeps_unpacked_batch_allowance():
+    model = SimpleNamespace(extra_conds_shapes=lambda **kwargs: {},
+                            memory_required=lambda shape, **kwargs: shape[0])
+    assert comfy.sampler_helpers.estimate_memory(
+        SimpleNamespace(model=model), [3, 1, 8], {"positive": [{}]}) == (6, 3)
