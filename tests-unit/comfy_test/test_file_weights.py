@@ -1,7 +1,6 @@
 import copy
 import json
 import os
-import shutil
 
 import pytest
 import safetensors.torch
@@ -58,6 +57,28 @@ def static_loading(monkeypatch):
     monkeypatch.setattr(comfy.utils, "DISABLE_MMAP", False)
     # the loader replaces meta parameters, which usually are weights missing from a checkpoint
     monkeypatch.setattr(comfy.ops.disable_weight_init, "_zero_init_parameter", lambda module, name: None)
+    # meta tensors have no content
+    checksum = file_weights._checksum
+    monkeypatch.setattr(file_weights, "_checksum", lambda tensor: torch.tensor(0) if tensor.device == GPU else checksum(tensor))
+
+
+@pytest.fixture
+def free_vram(monkeypatch):
+    """Free memory of the GPU stand-in, which allocations do not reduce."""
+    free = {"bytes": 1024 ** 4}
+    get_free_memory = comfy.model_management.get_free_memory
+    monkeypatch.setattr(comfy.model_management, "get_free_memory",
+                        lambda dev=None, torch_free_too=False: get_free_memory(dev, torch_free_too) if dev != GPU
+                        else (free["bytes"], 0) if torch_free_too else free["bytes"])
+    return free
+
+
+@pytest.fixture
+def symbolic_patches(monkeypatch):
+    """Patching that also works on meta tensors."""
+    monkeypatch.setattr(comfy.lora, "calculate_weight", lambda patches, weight, key, **kwargs: weight.dequantize() if isinstance(weight, QuantizedTensor) else weight)
+    monkeypatch.setattr(comfy.float, "stochastic_rounding", lambda value, dtype, seed=0: value.to(dtype))
+    monkeypatch.setattr(comfy.model_patcher, "get_key_weight", lambda model, key, get=comfy.model_patcher.get_key_weight: (get(model, key)[0], None, None))
 
 
 @pytest.fixture(params=[False, True], ids=["plain", "int8"])
@@ -151,12 +172,12 @@ def move(module, device=GPU):
     file_weights.move_module(module, device)
 
 
-def test_modified_weight_is_not_restored(loaded):
+def test_modified_weight_is_not_restored(loaded, monkeypatch):
     model, _, _ = loaded
     for layer in model.layers:
         move(layer)
     assert all(file_weights.source(layer, "weight") is not None for layer in model.layers)
-    data(model.layers[0].weight).zero_()
+    monkeypatch.setattr(file_weights, "_checksum", lambda tensor: torch.tensor(int(tensor is model.layers[0].weight)))
     replaced = model.layers[1]
     replaced.weight = torch.nn.Parameter(torch.zeros(FEATURES, FEATURES, device=GPU), requires_grad=False)
     assert file_weights.source(model.layers[0], "weight") is None
@@ -164,12 +185,42 @@ def test_modified_weight_is_not_restored(loaded):
     assert file_weights.source(model.layers[2], "weight") is not None
 
 
+@pytest.mark.parametrize("inference", [False, True])
+def test_checksum_sees_every_write(loaded, inference):
+    model, _, _ = loaded
+    with torch.inference_mode(inference):
+        weight = copy.deepcopy(model.layers[0].weight)
+        before = file_weights._checksum(weight)
+        assert torch.equal(before, file_weights._checksum(model.layers[0].weight))
+        # neither counts as a new version of the parameter
+        data(weight).data[3, 5] += 1
+        assert not torch.equal(before, file_weights._checksum(weight))
+        if isinstance(weight, QuantizedTensor):
+            data(weight).data[3, 5] -= 1
+            assert torch.equal(before, file_weights._checksum(weight))
+            weight._params.scale.data[3] *= 2
+            assert not torch.equal(before, file_weights._checksum(weight))
+
+
+def test_replaced_file_stays_usable(loaded):
+    model, reference, path = loaded
+    for layer in model.layers:
+        move(layer)
+    checkpoint(path + ".new", isinstance(model.layers[0].weight, QuantizedTensor))
+    os.replace(path + ".new", path)
+    for layer in model.layers:
+        file_weights.restore(layer)
+    assert_from_file(model, reference)
+
+
 def test_overwritten_file_is_not_used(loaded):
     model, _, path = loaded
     for layer in model.layers:
         move(layer)
-    shutil.copy(path, path + ".new")
-    os.replace(path + ".new", path)
+    with open(path, "r+b") as f:
+        f.seek(-1, os.SEEK_END)
+        f.write(b"\0")
+    os.utime(path, ns=(0, 0))
     assert all(file_weights.source(layer, "weight") is None for layer in model.layers)
 
 
@@ -181,14 +232,10 @@ def test_copied_module_has_no_sources(loaded):
     assert file_weights.source(model.layers[0], "weight") is not None
 
 
-@pytest.mark.parametrize("offload", [CPU, GPU], ids=["offload_cpu", "offload_gpu"])
-def test_patched_weight_keeps_no_backup_copy(loaded, monkeypatch, offload):
+def test_patched_weight_keeps_no_backup_copy(loaded, symbolic_patches):
     model, reference, _ = loaded
-    patcher = comfy.model_patcher.ModelPatcher(model, GPU, offload)
+    patcher = comfy.model_patcher.ModelPatcher(model, GPU, CPU)
     add_patch(patcher)
-    monkeypatch.setattr(comfy.lora, "calculate_weight", lambda patches, weight, key, **kwargs: weight.dequantize() if isinstance(weight, QuantizedTensor) else weight)
-    monkeypatch.setattr(comfy.float, "stochastic_rounding", lambda value, dtype, seed=0: value.to(dtype))
-    monkeypatch.setattr(comfy.model_patcher, "get_key_weight", lambda model, key, get=comfy.model_patcher.get_key_weight: (get(model, key)[0], None, None))
 
     for _ in range(2):
         load(patcher)
@@ -205,6 +252,83 @@ def test_patched_weight_keeps_no_backup_copy(loaded, monkeypatch, offload):
 
         patcher.detach()
         assert_from_file(model, reference)
+
+
+def test_backup_on_the_gpu_survives_patch_changes(loaded, symbolic_patches, free_vram, monkeypatch):
+    model, reference, _ = loaded
+    patcher = comfy.model_patcher.ModelPatcher(model, GPU, GPU)
+    add_patch(patcher)
+    load(patcher)
+    backup = patcher.backup["layers.1.weight"]
+    assert backup.weight.device == GPU and file_weights.is_file_backed(backup.source)
+
+    # the next set of patches needs neither the file nor another copy
+    kept = data(backup.weight).untyped_storage()._cdata
+    with monkeypatch.context() as m:
+        m.setattr(file_weights.Readahead, "wait", lambda self, tensor: pytest.fail() if file_weights.is_file_backed(tensor) else None)
+        for _ in range(2):
+            patcher.patches_uuid = object()
+            load(patcher)
+            backup = patcher.backup["layers.1.weight"]
+            assert data(backup.weight).untyped_storage()._cdata == kept and backup.source is not None
+
+    size = data(backup.weight).nbytes
+    assert patcher.release_weight_backups(1) == size
+    assert patcher.release_weight_backups(1) == 0
+    assert file_weights.is_file_backed(patcher.backup["layers.1.weight"].weight)
+
+    # patches still change, now from the file, and the copy is available again
+    patcher.patches_uuid = object()
+    load(patcher)
+    assert patcher.backup["layers.1.weight"].source is not None
+    patcher.detach()
+    assert_from_file(model, reference)
+
+
+def test_no_backup_on_a_full_gpu(loaded, symbolic_patches, free_vram):
+    model, _, _ = loaded
+    free_vram["bytes"] = comfy.model_management.minimum_inference_memory()
+    patcher = comfy.model_patcher.ModelPatcher(model, GPU, GPU)
+    add_patch(patcher)
+    load(patcher)
+    assert file_weights.is_file_backed(patcher.backup["layers.1.weight"].weight)
+
+
+def test_free_memory_drops_backups_before_models(loaded, symbolic_patches, free_vram, monkeypatch):
+    model, _, _ = loaded
+    patcher = comfy.model_patcher.ModelPatcher(model, GPU, GPU)
+    add_patch(patcher)
+    load(patcher)
+    loaded_model = comfy.model_management.LoadedModel(patcher)
+    loaded_model.real_model = lambda: model
+    monkeypatch.setattr(comfy.model_management, "current_loaded_models", [loaded_model])
+    size = data(patcher.backup["layers.1.weight"].weight).nbytes
+
+    def unload(memory_to_free):
+        pytest.fail("the backups were sufficient")
+    monkeypatch.setattr(loaded_model, "model_unload", unload)
+    comfy.model_management.free_memory(free_vram["bytes"], GPU)
+    assert patcher.backup["layers.1.weight"].source is not None
+
+    release = patcher.release_weight_backups
+    def release_and_account(memory_to_free):
+        freed = release(memory_to_free)
+        free_vram["bytes"] += freed
+        return freed
+    monkeypatch.setattr(patcher, "release_weight_backups", release_and_account)
+    comfy.model_management.free_memory(free_vram["bytes"] + size, GPU)
+    assert patcher.backup["layers.1.weight"].source is None
+    assert file_weights.is_file_backed(patcher.backup["layers.1.weight"].weight)
+
+
+def test_overwritten_file_fails_instead_of_restoring_other_weights(loaded, symbolic_patches):
+    model, _, path = loaded
+    patcher = comfy.model_patcher.ModelPatcher(model, GPU, CPU)
+    add_patch(patcher)
+    load(patcher)
+    os.utime(path, ns=(0, 0))
+    with pytest.raises(RuntimeError, match="modified while the model was in use"):
+        patcher.detach()
 
 
 def test_patched_weights_match_a_copied_backup(loaded, monkeypatch):
@@ -233,8 +357,8 @@ def test_inplace_patching_copies_the_backup(loaded):
     patcher = comfy.model_patcher.ModelPatcher(model, CPU, CPU, weight_inplace_update=True)
     key = "layers.1.weight"
     weight = model.layers[1].weight
-    assert data(patcher._backup_weight(key, weight, True)).data_ptr() != data(weight).data_ptr()
-    assert data(patcher._backup_weight(key, weight, False)).data_ptr() == data(weight).data_ptr()
+    assert data(patcher._backup_weight(key, weight, True).weight).data_ptr() != data(weight).data_ptr()
+    assert data(patcher._backup_weight(key, weight, False).weight).data_ptr() == data(weight).data_ptr()
 
 
 def test_readahead_bounds_the_window(tmp_path, monkeypatch):

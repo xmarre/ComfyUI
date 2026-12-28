@@ -23,18 +23,28 @@ from comfy.quant_ops import QuantizedTensor
 _REGISTRY = "_comfy_file_weights"
 
 
-class FileMapping(NamedTuple):
-    path: str
-    identity: tuple
+class FileMapping:
+    """State of a mapped checkpoint.
 
-    @staticmethod
-    def file_identity(path):
-        stat = os.stat(path)
-        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    Pages of a private mapping are read again from the file, so writing to the file changes the weights and
+    truncating it makes them inaccessible. A file that is replaced by another one stays intact as long as it is
+    mapped, which is why the open file is checked and not its path.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self._file = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0))
+        self._finalizer = weakref.finalize(self, os.close, self._file)
+        self._finalizer.atexit = False
+        self._state = self._stat()
+
+    def _stat(self):
+        stat = os.fstat(self._file)
+        return (stat.st_size, stat.st_mtime_ns)
 
     def unchanged(self):
         try:
-            return self.file_identity(self.path) == self.identity
+            return self._stat() == self._state
         except OSError:
             return False
 
@@ -42,7 +52,7 @@ class FileMapping(NamedTuple):
 class _FileWeight(NamedTuple):
     source: torch.Tensor
     storage: weakref.ref
-    version: int | None
+    checksum: torch.Tensor
 
 
 class _Registry(dict):
@@ -53,13 +63,13 @@ class _Registry(dict):
 
 def mark_state_dict(state_dict, path):
     """Mark CPU tensors that view the mapping of the checkpoint at path."""
-    path = os.path.realpath(path)
-    mapping = FileMapping(path, FileMapping.file_identity(path))
+    mapping = FileMapping(os.path.realpath(path))
     for tensor in state_dict.values():
         tensor.untyped_storage()._comfy_file_mapping = mapping
 
 
-def _data(tensor):
+def stored(tensor):
+    """The tensor that holds the bytes of a weight."""
     return tensor._qdata if isinstance(tensor, QuantizedTensor) else tensor
 
 
@@ -68,7 +78,7 @@ def _is_plain(tensor):
 
 
 def is_file_backed(tensor):
-    data = _data(tensor)
+    data = stored(tensor)
     return (_is_plain(data) and data.device.type == "cpu"
             and getattr(data.untyped_storage(), "_comfy_file_mapping", None) is not None)
 
@@ -79,7 +89,7 @@ def parameter(weight):
     Tensors created in inference mode cannot become Parameters outside of it, and cloning one would
     copy the weight. The mapping is viewed by a tensor of the current mode instead.
     """
-    data = _data(weight)
+    data = stored(weight)
     with torch.inference_mode(False):
         alias = torch.empty(0, dtype=data.dtype).set_(data.untyped_storage(), data.storage_offset(), data.size(), data.stride())
     if isinstance(weight, QuantizedTensor):
@@ -87,18 +97,34 @@ def parameter(weight):
     return torch.nn.Parameter(alias, requires_grad=False)
 
 
-def _version(tensor):
-    return None if tensor.is_inference() else tensor._version
+def _checksum(tensor):
+    """Checksum of a weight as a tensor on its device.
+
+    Autograd versions cannot replace it: inference tensors have none and writes through .data do not count.
+    """
+    tensors = [stored(tensor)]
+    if isinstance(tensor, QuantizedTensor):
+        tensors += [v for v in vars(tensor._params).values() if isinstance(v, torch.Tensor)]
+    total = 0
+    for t in tensors:
+        t = t.detach().contiguous().flatten().view(torch.uint8)
+        words = t.numel() // 8 * 8
+        total = total * 31 + t[:words].view(torch.int64).sum() + t[words:].sum()
+    return total
 
 
 def remember(module, name, source):
     """Record the file tensor that the parameter `name` was copied from."""
-    data, current = _data(source), _data(module._parameters[name])
+    data, current = stored(source), stored(module._parameters[name])
     if (is_file_backed(source) and _is_plain(current) and current.device.type != "cpu"
             and isinstance(source, QuantizedTensor) == isinstance(module._parameters[name], QuantizedTensor)
             and current.dtype == data.dtype and current.shape == data.shape):
+        try:
+            checksum = _checksum(module._parameters[name])
+        except (RuntimeError, NotImplementedError, TypeError):
+            return  # not supported by the device, the weight is copied back instead
         module.__dict__.setdefault(_REGISTRY, _Registry())[name] = _FileWeight(
-            source, weakref.ref(current.untyped_storage()), _version(current))
+            source, weakref.ref(current.untyped_storage()), checksum)
 
 
 def remember_state_dict(model, state_dict):
@@ -110,6 +136,11 @@ def remember_state_dict(model, state_dict):
                 remember(module, name, source)
 
 
+def is_intact(weight):
+    """Whether the file of a file-backed weight still has the content that was loaded."""
+    return stored(weight).untyped_storage()._comfy_file_mapping.unchanged()
+
+
 def source(module, name):
     """The file-backed equivalent of a parameter, None if the parameter is not an unmodified copy of it."""
     entry = module.__dict__.get(_REGISTRY, {}).get(name)
@@ -118,9 +149,9 @@ def source(module, name):
     current = module._parameters.get(name)
     if current is None:
         return None
-    data = _data(current)
-    if (not _is_plain(data) or entry.storage() is not data.untyped_storage() or entry.version != _version(data)
-            or not _data(entry.source).untyped_storage()._comfy_file_mapping.unchanged()):
+    data = stored(current)
+    if (not _is_plain(data) or entry.storage() is not data.untyped_storage() or not is_intact(entry.source)
+            or not bool(_checksum(current) == entry.checksum)):
         del module.__dict__[_REGISTRY][name]
         return None
     if isinstance(current, QuantizedTensor):
@@ -200,7 +231,7 @@ class Readahead:
         if sys.platform != "linux":
             return
         for tensor in tensors:
-            data = _data(tensor)
+            data = stored(tensor)
             if is_file_backed(tensor) and data.is_contiguous() and data.numel() * data.element_size() >= self.MIN_SIZE:
                 if data.data_ptr() not in self._index:
                     self._index[data.data_ptr()] = len(self._items)
@@ -227,7 +258,7 @@ class Readahead:
         """Return once the tensor is resident, and queue the tensors that are consumed after it."""
         if self._pool is None or not is_file_backed(tensor):
             return
-        position = self._index.get(_data(tensor).data_ptr())
+        position = self._index.get(stored(tensor).data_ptr())
         if position is None:
             return
         while self._next < len(self._items) and (self._next <= position or self._ahead < self.WINDOW):
