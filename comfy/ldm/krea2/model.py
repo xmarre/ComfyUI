@@ -20,6 +20,7 @@ import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
 import comfy.patcher_extension
+import comfy.quant_ops
 import comfy.ldm.common_dit
 import comfy.utils
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
@@ -41,6 +42,22 @@ class RMSNorm(nn.Module):
         weight = comfy.model_management.cast_to(self.scale, dtype=torch.float32, device=x.device) + 1.0
         return F.rms_norm(x.float(), (x.shape[-1],), weight=weight, eps=self.eps).to(dtype)
 
+    def modulated(self, x, linears, scale, shift, split):
+        """scale and shift applied to the normalized x as one input for linears, or None if they cannot share it."""
+        if not _calls_forward(self):
+            return None
+
+        def materialize():
+            out = self(x)
+            for i, rows in enumerate((slice(None),) if split is None else (slice(None, split), slice(split, None))):
+                out[:, rows].mul_(1 + scale[:, i:i + 1]).add_(shift[:, i:i + 1])
+            return out
+
+        # The norm weight is folded into the scale in fp32 and rounded once.
+        weight = comfy.model_management.cast_to(self.scale, dtype=torch.float32, device=x.device) + 1.0
+        return comfy.ops.LinearInput.modulated(
+            x, linears, (weight * (1.0 + scale.float()) - 1.0).to(x.dtype), shift.to(x.dtype), self.eps, split, materialize)
+
 
 class QKNorm(nn.Module):
     def __init__(self, dim: int, device=None, dtype=None, operations=None):
@@ -54,6 +71,8 @@ class QKNorm(nn.Module):
 
 _SHARE_INT8 = os.getenv("COMFY_KREA2_SHARED_INT8") == "1"
 _GATED_INT8 = os.getenv("COMFY_KREA2_GATED_INT8", "").lower()
+# Fuse each block's normalization, modulation, gates and residuals into its INT8 projections.
+_FUSED_INT8 = os.getenv("COMFY_KREA2_FUSED_INT8") == "1"
 
 
 _NVTX = os.getenv("COMFY_KREA2_NVTX") == "1"
@@ -88,6 +107,25 @@ def _report_gate(transform, width, reason):
                  transform, width, reason)
 
 
+def _calls_forward(module):
+    """Whether calling the module only runs its class's forward, without hooks or replacements."""
+    hooks = torch.nn.modules.module
+    return not ("forward" in vars(module) or module._compiled_call_impl or module._forward_hooks
+                or module._forward_pre_hooks or hooks._global_forward_hooks or hooks._global_forward_pre_hooks)
+
+
+def _segments(modulation, batch):
+    """[B, S, D] rows from modulation that stacks the t=0 rows of the reference tokens after the batch."""
+    if modulation.shape[0] == batch:
+        return modulation
+    return torch.cat((modulation[:batch], modulation[batch:]), dim=1)
+
+
+@functools.lru_cache(maxsize=16)
+def _report_fused(branch, active):
+    logging.info("Krea 2 fused INT8 requested: branch=%s route=%s", branch, "fused" if active else "standard")
+
+
 def _prepare_gate(x, other, linear, transform):
     if _GATED_INT8 not in ("1", transform):
         return nullcontext(("disabled", NotImplemented))
@@ -115,6 +153,16 @@ class SwiGLU(nn.Module):
         self.gate = operations.Linear(features, mlpdim, bias=bias, device=device, dtype=dtype)
         self.up = operations.Linear(features, mlpdim, bias=bias, device=device, dtype=dtype)
         self.down = operations.Linear(mlpdim, features, bias=bias, device=device, dtype=dtype)
+
+    def fused_residual(self, active, residual, residual_scale, split, inplace):
+        """residual + residual_scale * self(input) for a prepared input."""
+        with _range(residual, "mlp_gate_up"):
+            gate, up = active.linear(self.gate), active.linear(self.up)
+        active.release()
+        gated = comfy.ops.LinearInput.gated(gate, up, self.down, "swiglu")
+        del gate, up
+        with _range(residual, "mlp_down"):
+            return gated.linear(self.down, residual, residual_scale, split, inplace)
 
     def forward(self, x):
         with _range(x, "mlp_gate_up"):
@@ -153,9 +201,18 @@ class Attention(nn.Module):
         self.qknorm = QKNorm(self.headdim, device=device, dtype=dtype, operations=operations)
         self.wo = operations.Linear(dim, dim, bias=bias, device=device, dtype=dtype)
 
+    def fused_residual(self, active, residual, residual_scale, split, freqs, mask, transformer_options):
+        """residual + residual_scale * self(input) for a prepared input."""
+        with _range(residual, "qkv_gate"):
+            q, k, v, gate = (active.linear(m) for m in (self.wq, self.wk, self.wv, self.gate))
+        active.release()
+        out = self._attend(residual, q, k, v, freqs, mask, transformer_options, fuse_rope=True)
+        gated = comfy.ops.LinearInput.gated(out, gate, self.wo, "sigmoid_gate")
+        del q, k, v, out, gate
+        with _range(residual, "attention_out"):
+            return gated.linear(self.wo, residual, residual_scale, split)
+
     def forward(self, x, freqs=None, mask=None, transformer_options={}):
-        transformer_patches = transformer_options.get("patches", {})
-        extra_options = transformer_options.copy()
         with _range(x, "qkv_gate"):
             group = _project_group(x, self.wq, self.wk, self.wv, self.gate) if _SHARE_INT8 else NotImplemented
             if group is NotImplemented:
@@ -163,11 +220,35 @@ class Attention(nn.Module):
             else:
                 q, k, v, gate = group
                 del group
+        out = self._attend(x, q, k, v, freqs, mask, transformer_options)
+        del q, k, v
+
+        with _range(x, "attention_out"):
+            with _prepare_gate(out, gate, self.wo, "sigmoid_gate") as (reason, project):
+                if project is not NotImplemented:
+                    del out, gate
+                    projected = project()
+                    _gate_result("sigmoid_gate", x.shape[-1], "fused")
+                    return projected
+            _gate_result("sigmoid_gate", x.shape[-1], reason)
+            return self.wo(out * F.sigmoid(gate))
+
+    def _attend(self, x, q, k, v, freqs, mask, transformer_options, fuse_rope=False):
+        transformer_patches = transformer_options.get("patches", {})
+        extra_options = transformer_options.copy()
         q = rearrange(q, "B L (H D) -> B H L D", H=self.heads)
         k = rearrange(k, "B L (H D) -> B H L D", H=self.kvheads)
         v = rearrange(v, "B L (H D) -> B H L D", H=self.kvheads)
+        # Attention patches take q and k between the norm and the rotary embedding.
+        fuse_rope = (fuse_rope and freqs is not None and "attn1_patch" not in transformer_patches
+                     and all(map(_calls_forward, (self.qknorm, self.qknorm.qnorm, self.qknorm.knorm))))
         with _range(x, "qk_norm"):
-            q, k = self.qknorm(q, k)
+            if fuse_rope:
+                q_scale, k_scale = (comfy.model_management.cast_to(m.scale, dtype=torch.float32, device=x.device) + 1.0
+                                    for m in (self.qknorm.qnorm, self.qknorm.knorm))
+                q, k = comfy.quant_ops.ck.rms_rope(q, k, freqs, q_scale, k_scale, self.qknorm.qnorm.eps)
+            else:
+                q, k = self.qknorm(q, k)
 
         if "block_index" in transformer_options and "attn1_patch" in transformer_patches:
             for p in transformer_patches["attn1_patch"]:
@@ -176,7 +257,7 @@ class Attention(nn.Module):
                 freqs, mask = out.get("pe", freqs), out.get("attn_mask", mask)
 
         with _range(x, "rope_and_gqa"):
-            if freqs is not None:
+            if freqs is not None and not fuse_rope:
                 q, k = apply_rope(q, k, freqs)
             if self.kvheads != self.heads:
                 rep = self.heads // self.kvheads
@@ -189,16 +270,7 @@ class Attention(nn.Module):
         if "block_index" in transformer_options and "attn1_output_patch" in transformer_patches:
             for p in transformer_patches["attn1_output_patch"]:
                 out = p(out, extra_options)
-
-        with _range(x, "attention_out"):
-            with _prepare_gate(out, gate, self.wo, "sigmoid_gate") as (reason, project):
-                if project is not NotImplemented:
-                    del out, gate
-                    projected = project()
-                    _gate_result("sigmoid_gate", x.shape[-1], "fused")
-                    return projected
-            _gate_result("sigmoid_gate", x.shape[-1], reason)
-            return self.wo(out * F.sigmoid(gate))
+        return out
 
 
 class SimpleModulation(nn.Module):
@@ -270,47 +342,53 @@ class SingleStreamBlock(nn.Module):
         self.attn = Attention(features, heads, kvheads=kvheads, bias=bias, device=device, dtype=dtype, operations=operations)
         self.mlp = SwiGLU(features, multiplier, bias, device=device, dtype=dtype, operations=operations)
 
+    def _fused_input(self, branch, x, norm, module, linears, scale, shift, split):
+        if not _FUSED_INT8:
+            return None
+        active = None
+        if _calls_forward(module):
+            active = norm.modulated(x, linears, _segments(scale, x.shape[0]), _segments(shift, x.shape[0]), split)
+        if not torch.compiler.is_compiling():
+            _report_fused(branch, active is not None)
+        return active
+
     def forward(self, x, vec, freqs, mask=None, timestep_zero_index=None, transformer_options={}):
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
-        if timestep_zero_index is not None:
-            bs = x.shape[0]
-            ref_prescale = prescale[bs:]
-            ref_preshift = preshift[bs:]
-            ref_pregate = pregate[bs:]
-            ref_postscale = postscale[bs:]
-            ref_postshift = postshift[bs:]
-            ref_postgate = postgate[bs:]
-            prescale = prescale[:bs]
-            preshift = preshift[:bs]
-            pregate = pregate[:bs]
-            postscale = postscale[:bs]
-            postshift = postshift[:bs]
-            postgate = postgate[:bs]
+        # Reference tokens start at split and take the t=0 modulation stacked after the batch.
+        bs, split = x.shape[0], timestep_zero_index
+        attn, mlp = self.attn, self.mlp
 
+        active = self._fused_input("attention", x, self.prenorm, attn, (attn.wq, attn.wk, attn.wv, attn.gate),
+                                   prescale, preshift, split)
+        if active is not None:
+            x = attn.fused_residual(active, x, _segments(pregate, bs).to(x.dtype), split, freqs, mask, transformer_options)
+        elif split is None:
+            x = x + pregate * attn((1 + prescale) * self.prenorm(x) + preshift, freqs, mask, transformer_options=transformer_options)
+        else:
             pre = self.prenorm(x)
-            pre[:, :timestep_zero_index].mul_(1 + prescale).add_(preshift)
-            pre[:, timestep_zero_index:].mul_(1 + ref_prescale).add_(ref_preshift)
-            attn = self.attn(pre, freqs, mask, transformer_options=transformer_options)
+            pre[:, :split].mul_(1 + prescale[:bs]).add_(preshift[:bs])
+            pre[:, split:].mul_(1 + prescale[bs:]).add_(preshift[bs:])
+            out = attn(pre, freqs, mask, transformer_options=transformer_options)
             del pre
-            attn[:, :timestep_zero_index].mul_(pregate)
-            attn[:, timestep_zero_index:].mul_(ref_pregate)
-            x = x + attn
-            del attn
+            out[:, :split].mul_(pregate[:bs])
+            out[:, split:].mul_(pregate[bs:])
+            x = x + out
+            del out
 
-            post = self.postnorm(x)
-            post[:, :timestep_zero_index].mul_(1 + postscale).add_(postshift)
-            post[:, timestep_zero_index:].mul_(1 + ref_postscale).add_(ref_postshift)
-            mlp = self.mlp(post)
-            del post
-            mlp[:, :timestep_zero_index].mul_(postgate)
-            mlp[:, timestep_zero_index:].mul_(ref_postgate)
-            x = x + mlp
-            del mlp
-            return x
-
-        x = x + pregate * self.attn((1 + prescale) * self.prenorm(x) + preshift, freqs, mask, transformer_options=transformer_options)
-        x = x + postgate * self.mlp((1 + postscale) * self.postnorm(x) + postshift)
-        return x
+        active = self._fused_input("mlp", x, self.postnorm, mlp, (mlp.gate, mlp.up), postscale, postshift, split)
+        if active is not None:
+            # x is the attention branch's private output here.
+            return mlp.fused_residual(active, x, _segments(postgate, bs).to(x.dtype), split, inplace=True)
+        if split is None:
+            return x + postgate * mlp((1 + postscale) * self.postnorm(x) + postshift)
+        post = self.postnorm(x)
+        post[:, :split].mul_(1 + postscale[:bs]).add_(postshift[:bs])
+        post[:, split:].mul_(1 + postscale[bs:]).add_(postshift[bs:])
+        out = mlp(post)
+        del post
+        out[:, :split].mul_(postgate[:bs])
+        out[:, split:].mul_(postgate[bs:])
+        return x + out
 
 
 class LastLayer(nn.Module):
@@ -374,6 +452,8 @@ class SingleStreamDiT(nn.Module):
     def forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
         # Attention patches can retain KV tensors across steps and training saves activations for backward.
         compile_allocations = not comfy.model_management.in_training and not transformer_options.get("patches")
+        if _FUSED_INT8 and x.is_cuda:
+            comfy.ops.LinearInput.warm(x.device, x.dtype)
         with comfy.model_prefetch.malloc_graph_scope(x.device) if compile_allocations else nullcontext():
             return comfy.patcher_extension.WrapperExecutor.new_class_executor(
                 self._forward,
