@@ -23,6 +23,7 @@ import struct
 import ctypes
 import os
 import comfy.memory_management
+import comfy.file_weights
 import comfy.storage
 from comfy import ravu
 from comfy.anonymous_file import create_anonymous_file
@@ -210,6 +211,8 @@ def load_torch_file(ckpt, safe_load=False, device=None, return_metadata=False):
                         sd[k] = tensor
                     if return_metadata:
                         metadata = f.metadata()
+                if not DISABLE_MMAP and device.type == "cpu":
+                    comfy.file_weights.mark_state_dict(sd, ckpt)
         except Exception as e:
             if len(e.args) > 0:
                 message = e.args[0]
