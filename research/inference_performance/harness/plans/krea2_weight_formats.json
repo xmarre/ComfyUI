@@ -1,0 +1,65 @@
+{
+ "root": "~/comfy-perf/stack",
+ "model_paths": "~/comfy-perf/model_paths.yaml",
+ "port": 8199,
+ "rounds": 1,
+ "flags": [
+  "--fast",
+  "fp16_accumulation"
+ ],
+ "unset_env": [
+  "COMFY_KREA2_SHARED_INT8",
+  "COMFY_KREA2_GATED_INT8",
+  "SLRD_ASAG_FUSION",
+  "VDN_H3_PERF_PROFILE",
+  "H3_LIFECYCLE_TRACE",
+  "COMFYUI_GLOBAL_TRIM"
+ ],
+ "arms": {
+  "bf16": {
+   "root": "~/comfy-perf/upstream",
+   "workload_overrides": {
+    "unet": "krea2_turbo_bf16.safetensors"
+   }
+  },
+  "int8": {
+   "root": "~/comfy-perf/upstream",
+   "workload_overrides": {
+    "unet": "krea2_turbo_int8_convrot.safetensors"
+   }
+  },
+  "nvfp4": {
+   "root": "~/comfy-perf/upstream",
+   "workload_overrides": {
+    "unet": "krea2_turbo_nvfp4_test.safetensors"
+   }
+  },
+  "nvfp4_int8_mix": {
+   "root": "~/comfy-perf/upstream",
+   "workload_overrides": {
+    "unet": "krea2_turbo_nvfp4_int8_mix_test.safetensors"
+   }
+  },
+  "bf16_int8_attention": {
+   "root": "~/comfy-perf/upstream",
+   "workload_overrides": {
+    "unet": "krea2_turbo_bf16.safetensors",
+    "attention": "comfy kitchen attention"
+   }
+  }
+ },
+ "workloads": {
+  "krea2_1mp": {
+   "family": "krea2",
+   "unet": "krea2_turbo_int8_convrot.safetensors",
+   "clip": "qwen3vl_4b_fp8_scaled.safetensors",
+   "vae": "qwen_image_vae.safetensors",
+   "width": 1024,
+   "height": 1024,
+   "steps": 8,
+   "compute_dtype": "fp16",
+   "warm_runs": 8,
+   "profile_call": -1
+  }
+ }
+}

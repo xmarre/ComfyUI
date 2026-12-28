@@ -1,0 +1,192 @@
+diff --git a/comfy/ldm/krea2/model.py b/comfy/ldm/krea2/model.py
+index 33c7a388..7c220226 100644
+--- a/comfy/ldm/krea2/model.py
++++ b/comfy/ldm/krea2/model.py
+@@ -15,12 +15,13 @@ from einops import rearrange
+ 
+ import comfy.model_management
+ import comfy.model_prefetch
++import comfy.ops
+ import comfy.patcher_extension
+ import comfy.ldm.common_dit
+ import comfy.utils
+ from comfy.ldm.flux.layers import EmbedND, timestep_embedding
+ from comfy.ldm.flux.math import apply_rope
+-from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked
++from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked, uses_registered_attention
+ from comfy.ldm.modules.torus import torus_layout
+ 
+ 
+@@ -77,6 +78,11 @@ class Attention(nn.Module):
+         self.qknorm = QKNorm(self.headdim, device=device, dtype=dtype, operations=operations)
+         self.wo = operations.Linear(dim, dim, bias=bias, device=device, dtype=dtype)
+ 
++    def _accepts_grouped_kv(self, transformer_options):
++        # Custom overrides, tiled attention and the sparse kernels expect one K/V head for each query head.
++        return (uses_registered_attention(transformer_options) and not transformer_options.get("torus")
++                and self.comfy_attention.method in (None, "comfy_kitchen_int8"))
++
+     def forward(self, x, freqs=None, mask=None, transformer_options={}):
+         transformer_patches = transformer_options.get("patches", {})
+         extra_options = transformer_options.copy()
+@@ -94,13 +100,16 @@ class Attention(nn.Module):
+ 
+         if freqs is not None:
+             q, k = apply_rope(q, k, freqs)
++        attention_args = {}
+         if self.kvheads != self.heads:
+-            rep = self.heads // self.kvheads
+-            k = k.repeat_interleave(rep, dim=1)
+-            v = v.repeat_interleave(rep, dim=1)
++            if self._accepts_grouped_kv(transformer_options):
++                attention_args["enable_gqa"] = True
++            else:
++                k, v = comfy.ops.repeat_kv_for_gqa(k, v, self.heads, 1)
+         q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
+         out = optimized_attention_masked(q, k, v, self.heads, mask=mask, skip_reshape=True,
+-                                         preferred_attention=self.comfy_attention, transformer_options=transformer_options)
++                                         preferred_attention=self.comfy_attention, transformer_options=transformer_options,
++                                         **attention_args)
+ 
+         if "block_index" in transformer_options and "attn1_output_patch" in transformer_patches:
+             for p in transformer_patches["attn1_output_patch"]:
+@@ -383,7 +392,7 @@ class SingleStreamDiT(nn.Module):
+         transformer_options["block_type"] = "single"
+         transformer_options["img_slice"] = [txtlen, combined.shape[1]]
+         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), x.device, transformer_options)
+-        enable_graph = self.diffusion_graphs and not patches and "optimized_attention_override" not in transformer_options
++        enable_graph = self.diffusion_graphs and not patches and uses_registered_attention(transformer_options)
+         for i, block in enumerate(self.blocks):
+             transformer_options["block_index"] = i
+             def core():
+diff --git a/comfy/ldm/modules/attention.py b/comfy/ldm/modules/attention.py
+index b312899e..2f8eb95f 100644
+--- a/comfy/ldm/modules/attention.py
++++ b/comfy/ldm/modules/attention.py
+@@ -74,6 +74,14 @@ def get_attention_function(name: str, default: Any=...) -> Union[Callable, None]
+             return default
+     return REGISTERED_ATTENTION_FUNCTIONS[name]
+ 
++def uses_registered_attention(transformer_options):
++    """Whether attention runs in the default or another registered dense function, without a custom override."""
++    override = transformer_options.get("optimized_attention_override")
++    if override is None:
++        return True
++    function = getattr(override, "dense_attention", None)
++    return function is not None and any(function is registered for registered in REGISTERED_ATTENTION_FUNCTIONS.values())
++
+ 
+ class ComfyAttention(ConfigurableModule):
+     def __init__(self):
+diff --git a/comfy/model_patcher.py b/comfy/model_patcher.py
+index d901fe7e..f8855efe 100644
+--- a/comfy/model_patcher.py
++++ b/comfy/model_patcher.py
+@@ -694,6 +694,7 @@ class ModelPatcher:
+ 
+         if hasattr(optimized_attention, "container_function") and optimized_attention.container_function is not None:
+             optimized_attention_override.container_function = optimized_attention.container_function
++        optimized_attention_override.dense_attention = optimized_attention
+         self.model_options["transformer_options"]["optimized_attention_override"] = optimized_attention_override
+ 
+     def set_model_input_block_patch(self, patch):
+diff --git a/tests-unit/comfy_test/test_krea2_grouped_attention.py b/tests-unit/comfy_test/test_krea2_grouped_attention.py
+new file mode 100644
+index 00000000..3c6160ab
+--- /dev/null
++++ b/tests-unit/comfy_test/test_krea2_grouped_attention.py
+@@ -0,0 +1,94 @@
++import types
++
++import pytest
++import torch
++
++from comfy.cli_args import args
++
++if not torch.cuda.is_available():
++    args.cpu = True
++
++import comfy.ops
++from comfy.ldm.krea2 import model as krea2
++from comfy.ldm.modules.attention import get_attention_function
++from comfy.model_patcher import ModelPatcher
++
++
++@pytest.fixture
++def attention():
++    torch.manual_seed(0)
++    module = krea2.Attention(64, 8, 2, operations=comfy.ops.disable_weight_init)
++    for parameter in module.parameters():
++        torch.nn.init.normal_(parameter, std=0.2)
++    return module
++
++
++@pytest.fixture
++def seen(monkeypatch):
++    calls = []
++    original = krea2.optimized_attention_masked
++
++    def record(q, k, v, *args, **kwargs):
++        calls.append((k.peek().shape[1], v.peek().shape[1], kwargs.get("enable_gqa", False)))
++        return original(q, k, v, *args, **kwargs)
++
++    monkeypatch.setattr(krea2, "optimized_attention_masked", record)
++    return calls
++
++
++def reference(module, x, mask=None):
++    """The block with K and V repeated for each query head."""
++    b, length, _ = x.shape
++    q, k, v = (linear(x).view(b, length, -1, module.headdim).transpose(1, 2) for linear in (module.wq, module.wk, module.wv))
++    q, k = module.qknorm(q, k)
++    k, v = (t.repeat_interleave(4, dim=1) for t in (k, v))
++    out = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
++    return module.wo(out.transpose(1, 2).reshape(b, length, -1) * torch.sigmoid(module.gate(x)))
++
++
++@pytest.mark.parametrize("masked", [False, True])
++def test_dense_attention_receives_grouped_kv(attention, seen, masked):
++    x = torch.randn(2, 11, 64)
++    mask = torch.randn(1, 1, 11, 11) if masked else None
++    torch.testing.assert_close(attention(x, mask=mask), reference(attention, x, mask))
++    assert seen == [(2, 2, True)]
++
++
++def test_override_receives_expanded_kv(attention, seen):
++    x = torch.randn(1, 11, 64)
++    shapes = []
++
++    def override(func, q, k, v, *args, **kwargs):
++        shapes.append((q.shape, k.shape, v.shape))
++        return func(q, k, v, *args, **kwargs)
++
++    out = attention(x, transformer_options={"optimized_attention_override": override})
++    torch.testing.assert_close(out, reference(attention, x))
++    assert shapes == [(torch.Size([1, 8, 11, 8]),) * 3]
++
++
++@pytest.mark.parametrize("method", ["comfy_kitchen_sol", "comfy_kitchen_spark"])
++def test_sparse_checkpoint_attention_receives_expanded_kv(attention, seen, method):
++    attention.comfy_attention.method = method
++    attention(torch.randn(1, 11, 64))
++    assert seen == [(8, 8, False)]
++
++
++def test_seamless_tiling_receives_expanded_kv(attention):
++    assert not attention._accepts_grouped_kv({"torus": [object()]})
++    assert attention._accepts_grouped_kv({"torus": []})
++
++
++def test_selected_dense_backend_receives_grouped_kv(attention, seen):
++    patcher = types.SimpleNamespace(model_options={"transformer_options": {}})
++    ModelPatcher.set_model_optimized_attention(patcher, get_attention_function("sub_quad"))
++    options = patcher.model_options["transformer_options"]
++    x = torch.randn(1, 11, 64)
++    torch.testing.assert_close(attention(x, transformer_options=options), reference(attention, x))
++    assert seen == [(2, 2, True)]
++
++
++def test_unregistered_function_is_a_custom_override(attention):
++    patcher = types.SimpleNamespace(model_options={"transformer_options": {}})
++    ModelPatcher.set_model_optimized_attention(patcher, lambda q, k, v, heads, **kwargs: q)
++    assert not attention._accepts_grouped_kv(patcher.model_options["transformer_options"])
