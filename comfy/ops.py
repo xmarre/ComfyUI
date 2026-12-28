@@ -1199,6 +1199,124 @@ def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
     return _linear_residual(out, residual, residual_scale)
 
 
+def _runs_own_forward(linear):
+    """Whether calling the module runs exactly its class's forward."""
+    hooks = torch.nn.modules.module
+    methods = getattr(linear, "_shared_methods", None)
+    cls = type(linear)
+    if methods is None or methods != (cls.forward, cls.forward_comfy_cast_weights, cls._forward):
+        return False
+    for name in ("forward", "_forward", "forward_comfy_cast_weights"):
+        bound = vars(linear).get(name)
+        # Ejecting an adapter can leave the original bound method on the instance.
+        if bound is not None and (getattr(bound, "__self__", None) is not linear
+                                  or getattr(bound, "__func__", None) is not getattr(cls, name)):
+            return False
+    return not (linear.comfy_force_forward or linear._compiled_call_impl
+                or linear._forward_hooks or linear._forward_pre_hooks
+                or hooks._global_forward_hooks or hooks._global_forward_pre_hooks)
+
+
+class LinearInput:
+    """One activation that several Linear modules consume.
+
+    Each module gets the activation in the form that it needs. Plain INT8 ConvRot
+    modules multiply shared quantized rows. All other modules are called with the
+    floating-point activation, so adapters, hooks and custom forwards keep their
+    semantics. That activation is only computed when a module needs it.
+
+    The weights are resolved one at a time after the rows exist. This keeps the
+    ownership rules of offload buffers, and applies low-VRAM patches as in
+    Linear.forward.
+    """
+
+    def __init__(self, rows, materialize, dtype):
+        self._rows = rows
+        self._materialize = materialize
+        self._float = None
+        self.dtype = dtype
+
+    @staticmethod
+    def accepts(linear, dtype):
+        """Whether linear can use INT8 rows with the numerics of its own forward."""
+        if (not isinstance(linear, MixedPrecisionOp) or linear.quant_format != "int8_tensorwise"
+                or not isinstance(linear.weight, QuantizedTensor) or not getattr(linear, "layout_type", None)
+                or linear.bias is not None or linear._full_precision_mm
+                or linear.weight_function or linear.bias_function
+                or getattr(linear, "pre_quant_scale", None) is not None
+                or getattr(linear, "_combined_linear", None) is not None
+                or not _runs_own_forward(linear)):
+            return False
+        # A forced cast resolves the weight in the activation dtype. A dtype change
+        # or a low-VRAM patch then makes it a floating-point weight.
+        return not getattr(linear, "comfy_force_cast_weights", False) or (
+            linear.weight.dtype == dtype and not _has_linear_cast_hooks(linear))
+
+    @classmethod
+    def modulated(cls, x, linears, scale, shift, eps, split, materialize):
+        """rmsnorm(x) * (1 + scale) + shift for linears, or None when no rows can be shared.
+
+        scale and shift are [B, S, K]. Rows from split on use the second of S = 2 segments.
+        """
+        if not cls._enabled(x) or not any(cls.accepts(m, x.dtype) for m in linears):
+            return None
+        prepare = getattr(get_layout_class("TensorWiseINT8Layout"), "prepare_rms_adaln_input", None)
+        rows = NotImplemented if prepare is None else prepare(x, scale, shift, eps, split)
+        return None if rows is NotImplemented else cls(rows, materialize, x.dtype)
+
+    @classmethod
+    def gated(cls, x, other, linear, transform):
+        """silu(x) * other for "swiglu", x * sigmoid(other) for "sigmoid_gate"."""
+        def materialize():
+            if transform == "swiglu":
+                return torch.nn.functional.silu(x).mul_(other)
+            return x * torch.sigmoid(other)
+
+        rows = NotImplemented
+        if cls._enabled(x) and cls.accepts(linear, x.dtype):
+            prepare = getattr(get_layout_class("TensorWiseINT8Layout"), "prepare_gated_input", None)
+            if prepare is not None:
+                rows = prepare(x, other, transform)
+        return cls(None if rows is NotImplemented else rows, materialize, x.dtype)
+
+    @staticmethod
+    def warm(device, dtype):
+        """Build lookup tables that cannot be built inside a captured CUDA graph."""
+        warm = getattr(get_layout_class("TensorWiseINT8Layout"), "warm_gated_input", None)
+        if warm is not None:
+            warm(device, dtype)
+
+    @staticmethod
+    def _enabled(x):
+        return not (comfy.model_management.in_training or torch.is_grad_enabled() or torch.compiler.is_compiling())
+
+    def release(self):
+        """Drop the activation after its last projection."""
+        self._rows = self._float = self._materialize = None
+
+    def linear(self, linear, residual=None, residual_scale=None, split=None, inplace=False):
+        """linear(activation), or residual + residual_scale * linear(activation).
+
+        residual_scale is [B, S, N] with the segments of modulated(). inplace
+        allows the result to overwrite residual.
+        """
+        if self._rows is not None and self.accepts(linear, self.dtype):
+            run_every_op()
+            with CastBiasWeightContext(linear, input=None, dtype=linear.weight.dtype, device=self._rows.device,
+                                       bias_dtype=self.dtype, offloadable=True, compute_dtype=self.dtype,
+                                       want_requant=True) as (weight, _):
+                if self._rows.accepts(weight):
+                    return self._rows.linear(weight, residual, residual_scale, split, inplace)
+        if self._float is None:
+            self._float, self._materialize = self._materialize(), None
+        out = linear(self._float)
+        if residual is None:
+            return out
+        if split is None:
+            return residual + residual_scale * out
+        return residual + torch.cat((out[:, :split] * residual_scale[:, :1], out[:, split:] * residual_scale[:, 1:]), 1)
+
+
 def linear_input_act_(x, weight, bias, input_act=None, act_weight=None, act_eps=0.0,
                       residual=None, residual_scale=None, *, fp16_accumulation=True):
     """``linear(act(x))`` with optional residual addcmul, fused where the weight supports it.
