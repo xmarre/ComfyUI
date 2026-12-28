@@ -85,6 +85,11 @@ if enables_dynamic_vram():
 if os.name == "nt":
     os.environ['MIMALLOC_PURGE_DELAY'] = '0'
 
+if sys.platform.startswith("linux"):
+    # Large CPU tensors are allocated and freed for every decoded frame batch and preview. Ask for huge pages,
+    # so their first use takes one page fault per 2 MB instead of one per 4 KB. Read by torch at its first allocation.
+    os.environ.setdefault('THP_MEM_ALLOC_ENABLE', '1')
+
 if __name__ == "__main__":
     os.environ['TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL'] = '1'
     if args.default_device is not None and args.cuda_device != "all":
