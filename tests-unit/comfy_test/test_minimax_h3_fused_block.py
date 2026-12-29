@@ -265,3 +265,27 @@ def test_rowwise_fc1_hook_preserves_adapter_and_falls_back_for_observers(quantiz
     assert not h3._runs_own_forward(block.mlp.fc2)
     block.mlp.fc1.register_forward_pre_hook(lambda *args: None)
     assert not h3._runs_own_forward(block.mlp.fc1, split_rows=True)
+
+
+@torch.inference_mode()
+def test_attention_input_released_before_mlp(monkeypatch):
+    import weakref
+
+    block = make_block()
+    seen = []
+    original = h3._modulated_rms_norm
+
+    def attention(h, **kwargs):
+        seen.append(weakref.ref(h))
+        return torch.zeros_like(h)
+
+    def norm(*args):
+        assert seen[-1]() is None
+        result = original(*args)
+        seen.append(weakref.ref(result))
+        return result
+
+    monkeypatch.setattr(h3, "_modulated_rms_norm", norm)
+    monkeypatch.setattr(h3, "MLP_CHUNK_TOKENS", 1024)
+    block(torch.randn(2048, HIDDEN), torch.randn(2, T_DIM), [(0, 2048, 1)], None, attention=attention)
+    assert len(seen) == 3

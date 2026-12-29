@@ -421,6 +421,7 @@ class DiTBlock(nn.Module):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
         h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
         x = _mod_gate(x, gate_msa, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
+        del h  # release the full attention input before allocating the MLP expansion
         if (not comfy.model_management.in_training and _runs_own_forward(self.mlp)
                 and _runs_own_forward(self.norm2) and _runs_own_forward(self.mlp.fc1, split_rows=True) and _runs_own_forward(self.mlp.fc2)
                 and getattr(type(self.mlp).forward, "_fuses_residual", None) is type(self.mlp).forward):
@@ -443,6 +444,7 @@ class DiTBlock(nn.Module):
             if mixed is None:
                 h = _modulated_rms_norm(self.norm2, part, shift[row], scale[row])
                 part.copy_(self.mlp(h, residual=part, residual_scale=gate[row].to(x.dtype)))
+                del h  # release the previous piece before normalizing the next one
             else:
                 _mod_gate(part, gate, self.mlp(_mod_scale_shift(self.norm2(part), shift, scale, mixed)), mixed)
         return x
