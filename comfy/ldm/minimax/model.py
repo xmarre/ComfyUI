@@ -226,13 +226,20 @@ class MLP(nn.Module):
         # with a residual: residual + mlp(x) * residual_scale, fused into fc2 where the weight supports it
         h = self.fc1(x)
         if not _runs_own_forward(self.fc2):
+            attempt = getattr(comfy.ops, "try_bypassed_linear_input_act", None)
+            if attempt is not None:
+                out = attempt(self.fc2, h, "swiglu", residual=residual, residual_scale=residual_scale)
+                if out is not NotImplemented:
+                    return out
             h = comfy.ops.INPUT_ACT_EAGER["swiglu"](h)  # drop the gate/value pair before the hooked projection
-            out = self.fc2(h)
-            del h
-            return out if residual is None else torch.addcmul(residual, out, residual_scale)
+            return self._eager_fc2(h, residual, residual_scale)
         return comfy.ops.linear_input_act(self.fc2, h, "swiglu", residual=residual, residual_scale=residual_scale)
 
     forward._fuses_residual = forward
+
+    def _eager_fc2(self, h, residual, residual_scale):
+        out = self.fc2(h)
+        return out if residual is None else torch.addcmul(residual, out, residual_scale)
 
 
 class AdalnProj(nn.Module):
@@ -352,7 +359,7 @@ def _runs_own_forward(module, *, split_rows=False):
             # fc1 still runs through __call__. Only hooks that explicitly accept changes
             # to row boundaries, call count and activation lifetime can run on pieces.
             and (not module._forward_hooks or (split_rows and not module._forward_hooks_with_kwargs
-                 and all(vars(type(h)).get("comfy_rowwise_forward_hook") is True for h in module._forward_hooks.values())))
+                 and all(getattr(type(h), "comfy_rowwise_forward_hook", None) is True for h in module._forward_hooks.values())))
             and not module._backward_hooks and not module._backward_pre_hooks)
 
 
