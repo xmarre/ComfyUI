@@ -1,6 +1,8 @@
 # MiniMax H3 video VAE: 3D causal CNN encoder + ViT3D decoder. The image VAEs pair the encoder with a single-frame ViT decoder.
 
 import math
+import mmap
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
@@ -275,11 +277,27 @@ class FrameWriter:
             for c in range(frames.shape[1]):
                 output[b, c].copy_(frames[b, c])
 
+    def _prepare_pages(self, output):
+        # Fault in only the destination of this write, before the CUDA driver handles
+        # pageable memory. Each touched element is overwritten by the channel copy.
+        step = mmap.PAGESIZE // output.element_size()
+        for sample in output:
+            for channel in sample:
+                if channel.is_contiguous() and channel.numel() >= step:
+                    flat = channel.view(-1)
+                    # Keep strided fills below the CPU parallelization threshold.
+                    for pages in flat[::step].split(16384):
+                        pages.zero_()
+                    flat[-1:].zero_()
+
     def _copy_on_stream(self, output, frames, ready):
         # inference mode and the current stream are per thread
-        with torch.inference_mode(), torch.cuda.stream(self._stream):
-            self._stream.wait_event(ready)
-            self._copy(output, frames)
+        with torch.inference_mode():
+            if sys.platform == "linux" and not output.is_pinned():
+                self._prepare_pages(output)
+            with torch.cuda.stream(self._stream):
+                self._stream.wait_event(ready)
+                self._copy(output, frames)
 
     def _can_overlap(self, frames):
         return (frames.device.type == "cuda" and self.output.device.type == "cpu" and not torch.is_grad_enabled()

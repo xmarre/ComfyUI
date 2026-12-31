@@ -127,3 +127,24 @@ def test_gradients_disable_the_thread():
     frames = type("Frames", (), {"device": torch.device("cuda")})()
     with torch.enable_grad():
         assert not writer._can_overlap(frames)
+
+
+def test_prepare_pages_stays_in_channel_slices():
+    step = vae.mmap.PAGESIZE // 4
+    output = torch.full((2, 3, 5, 1, step + 1), -1.0)
+    target = output[:, :, 1:4]
+    writer = vae.FrameWriter(output)
+    writer._prepare_pages(target)
+    assert (output[:, :, [0, 4]] == -1).all()
+    assert (target.flatten(2)[:, :, ::step] == 0).all()
+    assert (target[:, :, -1, 0, -1] == 0).all()
+    assert (target[:, :, 0, 0, 1] == -1).all()
+    frames = torch.rand_like(target)
+    writer._copy(target, frames)
+    assert torch.equal(target, frames)
+
+
+def test_prepare_pages_skips_strided_channels():
+    output = torch.ones(1, 3, 3, 64, 64)
+    vae.FrameWriter(output)._prepare_pages(output[..., ::2])
+    assert (output == 1).all()
