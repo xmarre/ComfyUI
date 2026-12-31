@@ -1201,6 +1201,15 @@ def _has_linear_cast_hooks(linear):
 LOW_RANK_ROWS = 8192
 
 
+def try_bypassed_linear_input_act(linear, x, input_act, *, residual=None, residual_scale=None):
+    """Try a fused bypass without holding the expanded input across an eager fallback."""
+    if (not torch.is_inference_mode_enabled() or not getattr(linear, "comfy_force_forward", False)
+            or not isinstance(getattr(linear, "weight", None), QuantizedTensor)):
+        return NotImplemented
+    run_every_op()
+    return _bypassed_linear_input_act(linear, x, input_act, None, 0.0, residual, residual_scale)
+
+
 def _bypassed_linear_input_act(linear, x, input_act, act_weight, act_eps, residual, residual_scale):
     """The fused op of a quantized layer plus the LoRAs that bypass its weight, if nothing else uses its forward."""
     if (comfy.model_management.in_training or getattr(linear, "_full_precision_mm", False)

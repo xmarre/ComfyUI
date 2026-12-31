@@ -15,6 +15,7 @@ This is useful for:
     - Supporting multiple adapters with different strengths dynamically
 """
 
+import copy
 import logging
 from typing import NamedTuple, Optional, Union
 
@@ -263,6 +264,8 @@ class BypassForwardHook:
         if dtype is not None and dtype not in (torch.float32, torch.float16, torch.bfloat16):
             dtype = None
 
+        # Convert from the source factors on each injection, including after a dtype change.
+        self._source_weights = self.adapter.weights if type(self.adapter) is LoRAAdapter else None
         self._move_adapter_weights_to_device(device, dtype)
 
         self.replaced_forward = self.module.__dict__.get("forward")
@@ -312,8 +315,12 @@ class BypassForwardHook:
         weights = adapter.weights
         if isinstance(weights, (list, tuple)):
             new_weights = []
-            for w in weights:
-                if isinstance(w, torch.Tensor):
+            for index, w in enumerate(weights):
+                if (index == 2 and type(adapter) is LoRAAdapter and isinstance(w, torch.Tensor)
+                        and w.ndim == 0 and w.device.type == "cpu"):
+                    # Alpha is scalar metadata. Preserve its precision and avoid a device read.
+                    new_weights.append(w)
+                elif isinstance(w, torch.Tensor):
                     if dtype is not None:
                         new_weights.append(w.to(device=device, dtype=dtype))
                     else:
@@ -341,6 +348,9 @@ class BypassForwardHook:
             self.module.forward = self.replaced_forward
         else:
             self.module.__dict__.pop("forward", None)
+        if self._source_weights is not None:
+            self.adapter.weights = self._source_weights
+            self._source_weights = None
         self.module.comfy_force_forward = self.original_force_forward
         self.original_forward = None
         self.replaced_forward = None
@@ -457,17 +467,20 @@ class BypassInjectionManager:
             logging.debug(
                 f"[BypassManager] Creating hook for {key} (module type={type(module).__name__}, weight shape={module.weight.shape})"
             )
+            if isinstance(adapter, WeightAdapterBase) and not isinstance(adapter, nn.Module):
+                adapter = copy.copy(adapter)
             hook = BypassForwardHook(module, adapter, multiplier=strength)
             self.hooks.append(hook)
 
         logging.debug(f"[BypassManager] Created {len(self.hooks)} hooks")
 
-        # Create single injection that manages all hooks
+        # Each injection owns its bindings even when the manager is reused.
+        hooks = tuple(self.hooks)
         def inject_all(model_patcher):
             logging.debug(
-                f"[BypassManager] inject_all called, injecting {len(self.hooks)} hooks"
+                f"[BypassManager] inject_all called, injecting {len(hooks)} hooks"
             )
-            for hook in self.hooks:
+            for hook in hooks:
                 hook.inject()
                 logging.debug(
                     f"[BypassManager] Injected hook for {type(hook.module).__name__}"
@@ -475,9 +488,9 @@ class BypassInjectionManager:
 
         def eject_all(model_patcher):
             logging.debug(
-                f"[BypassManager] eject_all called, ejecting {len(self.hooks)} hooks"
+                f"[BypassManager] eject_all called, ejecting {len(hooks)} hooks"
             )
-            for hook in reversed(self.hooks):
+            for hook in reversed(hooks):
                 hook.eject()
 
         return [PatcherInjection(inject=inject_all, eject=eject_all)]
