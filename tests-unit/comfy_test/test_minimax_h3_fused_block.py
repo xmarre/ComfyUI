@@ -233,3 +233,41 @@ def test_block_replacements_receive_per_token_rows():
     model._run_blocks(torch.zeros(6, HIDDEN), None, segments, layout, options)
     assert replaced[0][1][2] is rows
     assert seen == [[(0, 2, 1), (2, 4, 0), (4, 6, 3)], [(0, 2, 1), (2, 4, 3), (4, 6, 0)]]
+
+
+@pytest.mark.parametrize("pdd_steps", [1, 4])
+@pytest.mark.parametrize("per_token", [False, True])
+def test_final_layer_rows_do_not_grow_with_the_sequence(monkeypatch, per_token, pdd_steps):
+    torch.manual_seed(0)
+    layer = h3.FinalLayer(HIDDEN, T_DIM, 96, 32, 1e-6, pdd_steps=pdd_steps, dtype=torch.bfloat16, device="cpu",
+                          operations=comfy.ops.manual_cast).requires_grad_(False).eval()
+    for p in layer.parameters():
+        p.copy_(torch.randn(p.shape) * 0.3)
+    x, t_emb = torch.randn(340, HIDDEN).bfloat16(), torch.randn(3, T_DIM).bfloat16()
+    row = torch.randint(0, 3, (301,), generator=torch.Generator().manual_seed(1)) if per_token else 2
+    grids = (h3.pdd_grid(pdd_steps, 12.0), h3.pdd_grid(pdd_steps, 4.0))
+
+    def run():
+        return layer(x, t_emb, (39, 340, row), (20, 39, 1), torch.tensor(1.0), torch.tensor([1.0, 0.5, 0.0]), grids)
+
+    expected = run()
+    monkeypatch.setattr(h3, "MLP_MAX_ROWS", 70)
+    rows = []
+    layer.norm.register_forward_hook(lambda m, inputs, out: rows.append(out.shape[0]))
+    actual = run()
+    assert sum(rows) == 320 and max(rows) <= 70
+    for a, b in zip(actual, expected):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
+
+
+def test_final_layer_training_keeps_one_piece(monkeypatch):
+    monkeypatch.setattr(h3, "MLP_MAX_ROWS", 16)
+    monkeypatch.setattr(comfy.model_management, "in_training", True)
+    layer = h3.FinalLayer(HIDDEN, T_DIM, 96, None, 1e-6, dtype=torch.float32, device="cpu", operations=comfy.ops.manual_cast)
+    for p in layer.parameters():
+        nn.init.normal_(p, std=0.1)
+    rows = []
+    layer.video_out.register_forward_hook(lambda m, inputs, out: rows.append(out.shape[0]))
+    out, = layer(torch.randn(80, HIDDEN), torch.randn(1, T_DIM), (10, 80, 0), None, None, None, (None,))
+    out.sum().backward()
+    assert rows == [70] and layer.video_out.weight.grad is not None

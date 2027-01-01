@@ -37,7 +37,7 @@ VISUAL_COND_TIMESTEP = 0.999
 AUDIO_COND_TIMESTEP = 1.0
 # token count above which the DiTBlock MLP runs in pieces
 MLP_CHUNK_TOKENS = 8192
-# rows of one piece at most: the [rows, 2 * ffn] fc1 buffer must not grow with the resolution
+# rows of one MLP or output layer piece at most: their buffers must not grow with the resolution
 MLP_MAX_ROWS = 16384
 # a modulation segment with at least this many rows gets its own fused MLP call, shorter ones share a call
 MLP_FUSE_MIN_ROWS = 1024
@@ -269,6 +269,10 @@ def _mod_row(vecs, row, dtype):
     return vecs[row].to(dtype)
 
 
+def _per_token(row, rows):
+    return torch.is_tensor(row) and row.ndim == 1 and row.numel() == rows
+
+
 def _uniform_segments(segments):
     """Replace per-token modulation rows by one segment per run of equal rows.
 
@@ -478,8 +482,16 @@ class FinalLayer(nn.Module):
             stop = max(stop, start + 1)
         out = []
         for head, seg, grid in zip((self.video_out, self.audio_out), (video_seg, audio_seg), grids):
-            h = self._modulate(x, shift, scale, seg)
-            out.append(head(h) if n == 1 else _pdd_head(head, h, grid, start, stop))
+            a, b, row = seg
+            # the modulated rows are fp32: a long stream runs in pieces, like the MLP
+            step = max(b - a, 1) if comfy.model_management.in_training else MLP_MAX_ROWS
+            parts = []
+            for i in range(a, max(b, a + 1), step):
+                j = min(i + step, b)
+                h = self._modulate(x, shift, scale, (i, j, row[i - a:j - a] if _per_token(row, b - a) else row))
+                parts.append(head(h) if n == 1 else _pdd_head(head, h, grid, start, stop))
+                del h
+            out.append(parts[0] if len(parts) == 1 else torch.cat(parts))
         return out
 
 
