@@ -35,8 +35,10 @@ FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 FRAME_RESCALE = 5.0 / 3.0
 VISUAL_COND_TIMESTEP = 0.999
 AUDIO_COND_TIMESTEP = 1.0
-# token count above which the DiTBlock MLP runs in two halves
+# token count above which the DiTBlock MLP runs in pieces
 MLP_CHUNK_TOKENS = 8192
+# rows of one piece at most: the [rows, 2 * ffn] fc1 buffer must not grow with the resolution
+MLP_MAX_ROWS = 16384
 # a modulation segment with at least this many rows gets its own fused MLP call, shorter ones share a call
 MLP_FUSE_MIN_ROWS = 1024
 # per-token modulation rows are split into uniform segments when they have at most this many
@@ -415,16 +417,16 @@ class DiTBlock(nn.Module):
         h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
         if h.shape[0] <= MLP_CHUNK_TOKENS or comfy.model_management.in_training:
             return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
-        # halves the [tokens, 2 * ffn] fc1 buffer
-        for hs in h.tensor_split(2):
+        # bounds the [tokens, 2 * ffn] fc1 buffer
+        for hs in h.tensor_split(max(2, -(-h.shape[0] // MLP_MAX_ROWS))):
             hs.copy_(self.mlp(hs))
         return _mod_gate(x, gate_mlp, h, mod_segments)
 
     def _fused_mlp_residual(self, x, shift, scale, gate, mod_segments):
-        # Every step is row-wise, so the stream can be updated piece by piece. At most half of a long
-        # sequence is in flight, which bounds the [tokens, 2 * ffn] fc1 buffer.
+        # Every step is row-wise, so the stream can be updated piece by piece. At most MLP_MAX_ROWS rows
+        # of a long sequence are in flight, which bounds the [tokens, 2 * ffn] fc1 buffer.
         rows = x.shape[0]
-        max_rows = rows if rows <= MLP_CHUNK_TOKENS else (rows + 1) // 2
+        max_rows = rows if rows <= MLP_CHUNK_TOKENS else min((rows + 1) // 2, MLP_MAX_ROWS)
         for a, b, row, mixed in _mlp_pieces(mod_segments, max_rows):
             part = x[a:b]
             if mixed is None:

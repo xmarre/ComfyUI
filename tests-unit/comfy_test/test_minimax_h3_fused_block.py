@@ -142,6 +142,22 @@ def test_pieces_cover_every_row_once(kind, max_rows):
     assert torch.equal(seen, expected)
 
 
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_projection_rows_do_not_grow_with_the_sequence(monkeypatch, fused, quantized):
+    block = make_block(quantized=quantized)
+    x, t_emb, segments = torch.randn(301, HIDDEN), torch.randn(2, T_DIM), segments_for("mixed", 301)
+    expected = reference(block, x, t_emb, segments, fake_attention)
+    monkeypatch.setattr(h3, "MLP_MAX_ROWS", 70)
+    rows = []
+    block.mlp.fc1.register_forward_hook(lambda m, inputs, out: rows.append(out.shape[0]))
+    if not fused:
+        block.mlp.register_forward_hook(lambda m, inputs, out: None)
+    actual = block(x.clone(), t_emb, segments, None, attention=fake_attention)
+    assert sum(rows) == 301 and max(rows) <= 70
+    assert (actual - expected).square().mean().sqrt() < 1e-3 * expected.square().mean().sqrt()
+
+
 @pytest.mark.parametrize("where", ["mlp", "norm2", "fc2"])
 def test_hooks_see_the_module_output(where):
     block = make_block()
